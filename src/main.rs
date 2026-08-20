@@ -24,6 +24,7 @@ mod metrics;
 mod models;
 mod scrape;
 mod theme;
+mod trace;
 mod ui;
 
 use app::App;

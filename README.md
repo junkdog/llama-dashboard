@@ -44,7 +44,8 @@ llama-dashboard --print-default-config > ~/.config/llama-dashboard.toml
 
 ```toml
 poll_interval_ms = 1000     # scrape cadence per dispatcher
-history          = 120      # samples per sparkline (2 minutes at the default cadence)
+bucket_ms        = 2000     # wall-clock width of one sparkline cell
+history          = 120      # cells per sparkline (4 minutes at the default bucket width)
 
 [[server]]
 name = "rocm"
@@ -53,7 +54,7 @@ url  = "http://127.0.0.1:11435"
 [[server]]
 name       = "vulkan"
 url        = "http://127.0.0.1:11437"
-timeout_ms = 15000          # optional, per-server; must outlast one prefill batch
+timeout_ms = 20000          # optional, per-server; must outlast one prefill batch
 ```
 
 Defining any `[[server]]` replaces the built-in list wholesale.
@@ -141,11 +142,27 @@ Two traps in the live counters, both handled:
 being prefilled they simply do not return. Measured against a 30k-token prompt on
 `qwen3.6-35B-A3B-UD-Q8_K_XL`: request latency rose from ~5 ms idle to **1.9 s** on the first
 2048-token batch and climbed to **3.6 s** by the last, tracking the growing attention window; the
-whole prefill ran ~700 tok/s over 42 s. `timeout_ms` therefore has to be sized against a batch,
-not against the poll interval — the old 2000 ms default timed out on *every* tick of a long
-prefill, and the prefill trace was a run of gaps reading 0.0 tok/s. A stalled read now also holds
-the previous slot counters instead of clearing them, so the next read that lands still has a
-baseline to diff against.
+whole prefill ran ~700 tok/s over 42 s. Repeated while another slot was decoding, every batch
+blocked for a flat **8.0 s**.
+
+Four consequences, all handled:
+
+- `timeout_ms` has to be sized against a batch, not against the poll interval. The old 2000 ms
+  default timed out on *every* tick of a long prefill, so the prefill trace was a run of gaps
+  reading 0.0 tok/s.
+- A stalled read holds the previous slot counters instead of clearing them, so the next read that
+  lands still has a baseline to diff against.
+- `/metrics` and `/slots` are issued concurrently. Back to back, each waits out its own batch:
+  measured over one prefill, sequential polling produced **9** samples where concurrent polling
+  produced **18**, for the same wall-clock. The tick deadline is likewise measured from the start
+  of the tick, not from when the poll returns — otherwise a busy dispatcher's period becomes
+  `poll + interval`.
+- A scrape tick is therefore **not** a unit of time, and the sparklines are not indexed by tick.
+  Every read's token delta is spread across the fixed-width wall-clock buckets its interval
+  covers, on an epoch shared by every trace, so one column is the same slice of real time in every
+  pane no matter how differently the dispatchers are ticking. A bucket nothing measured — the
+  scrape hadn't come back yet — repeats the last known value; a gap is reserved for having no
+  measurement at all to repeat.
 
 **5. `n_prompt_tokens` is the context occupancy — don't add `n_decoded` to it.** §5 gives context
 fill as `(n_prompt_tokens + next_token[0].n_decoded) / n_ctx`. Live, `n_prompt_tokens` already

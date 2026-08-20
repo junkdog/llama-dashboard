@@ -19,11 +19,16 @@ pub const DEFAULT_CONFIG: &str = r#"# llama-dashboard configuration.
 # How often each dispatcher is scraped, in milliseconds.
 poll_interval_ms = 1000
 
-# Samples retained per sparkline. At the default cadence, 120 is two minutes of history.
-history = 120
+# Wall-clock width of one sparkline cell, and how many cells are kept. Buckets are deliberately
+# decoupled from the scrape cadence: a model mid-prefill holds its endpoints for the length of a
+# physical batch, so its ticks stretch to seconds while an idle dispatcher keeps to the interval.
+# Each read's tokens are spread over the buckets its interval covers, so one column is the same
+# slice of real time in every pane. 2000 x 120 is four minutes of history.
+bucket_ms = 2000
+history   = 120
 
 # One [[server]] block per llama-server dispatcher. Defining any block replaces this list
-# wholesale. `name` and `url` are required; `timeout_ms` defaults to 15000. It has to be far
+# wholesale. `name` and `url` are required; `timeout_ms` defaults to 20000. It has to be far
 # longer than the poll interval: llama-server only services /slots and /metrics between physical
 # batches, so a prefill over a long context blocks them for seconds at a time. A timeout short
 # enough to trip on that turns the whole prefill into a run of gaps.
@@ -42,7 +47,11 @@ url  = "http://127.0.0.1:11437"
 pub struct Config {
     /// Scrape cadence per dispatcher.
     pub poll_interval_ms: u64,
-    /// Ring-buffer depth backing each sparkline.
+    /// Wall-clock width of one sparkline cell. Independent of the scrape cadence on purpose: a
+    /// busy dispatcher answers far more slowly than an idle one, and bucketing on real time is
+    /// what keeps their traces readable against each other.
+    pub bucket_ms: u64,
+    /// Ring-buffer depth backing each sparkline, in buckets.
     pub history: usize,
     /// The dispatchers to poll. `[[server]]` in TOML.
     #[serde(rename = "server")]
@@ -56,7 +65,7 @@ pub struct ServerConfig {
     pub name: String,
     /// Router base URL, e.g. `http://127.0.0.1:11435`. No trailing path.
     pub url: String,
-    /// Per-request wall-clock cap. Kept short: a hung dispatcher must not stall the tick.
+    /// Per-request wall-clock cap. Has to outlast one physical batch — see [`default_timeout_ms`].
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -65,6 +74,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             poll_interval_ms: default_poll_interval_ms(),
+            bucket_ms: default_bucket_ms(),
             history: default_history(),
             servers: vec![
                 ServerConfig {
@@ -85,15 +95,19 @@ impl Default for Config {
 const fn default_poll_interval_ms() -> u64 {
     1000
 }
+const fn default_bucket_ms() -> u64 {
+    2_000
+}
 const fn default_history() -> usize {
     120
 }
 /// Deliberately much longer than the poll interval. A per-model request is answered between
-/// physical batches, so it stalls for as long as the batch in flight takes — measured at ~3.5 s
-/// per 2048-token batch at 30k of context, and it grows from there. Timing out mid-prefill is
-/// what a stalled request usually means, not a broken endpoint.
+/// physical batches, so it stalls for as long as the batch in flight takes — measured at 3.5 s
+/// per 2048-token batch against an otherwise idle GPU, and 8.0 s while another slot was decoding
+/// alongside it. Timing out mid-prefill is what a stalled request usually means, not a broken
+/// endpoint, so this is sized with margin over the worst block observed.
 const fn default_timeout_ms() -> u64 {
-    15_000
+    20_000
 }
 
 impl Config {
@@ -134,6 +148,9 @@ impl Config {
         if cfg.history == 0 {
             anyhow::bail!("history must be > 0");
         }
+        if cfg.bucket_ms == 0 {
+            anyhow::bail!("bucket_ms must be > 0");
+        }
         Ok(cfg)
     }
 }
@@ -168,7 +185,7 @@ mod tests {
         assert_eq!(cfg.servers.len(), 2);
         assert_eq!(cfg.servers[0].name, "rocm");
         assert_eq!(cfg.servers[1].url, "http://127.0.0.1:11437");
-        assert_eq!(cfg.servers[0].timeout_ms, 15_000);
+        assert_eq!(cfg.servers[0].timeout_ms, 20_000);
     }
 
     #[test]

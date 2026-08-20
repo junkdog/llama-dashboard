@@ -198,7 +198,7 @@ fn model_lines(
     // to the exact per-request rate the `/metrics` counters commit at completion.
     out.push(rate_line(
         "decode",
-        &model.decode_history,
+        model.decode_history(),
         model.live_decode_tps.filter(|_| model.processing),
         model.held.decode_tps,
         theme::DECODE,
@@ -206,7 +206,7 @@ fn model_lines(
     ));
     out.push(rate_line(
         "prefill",
-        &model.prefill_history,
+        model.prefill_history(),
         model.live_prefill_tps.filter(|_| model.processing),
         model.held.prefill_tps,
         theme::PREFILL,

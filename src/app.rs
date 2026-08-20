@@ -2,12 +2,13 @@
 //! transition below is unit-testable in isolation.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, ServerConfig};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
 use crate::models::{ModelMeta, Props, Slot};
 use crate::scrape::ServerSnapshot;
+use crate::trace::{Grid, Trace};
 
 pub struct App {
     pub servers: Vec<ServerState>,
@@ -18,7 +19,8 @@ pub struct App {
     /// Rendered body height, published by the UI each frame so scrolling can be clamped.
     pub content_height: u16,
     pub viewport_height: u16,
-    history: usize,
+    /// Shared by every trace, so one column is the same instant in every pane.
+    grid: Grid,
 }
 
 pub struct ServerState {
@@ -61,10 +63,8 @@ pub struct ModelState {
     /// still shows what it was doing. Rendered de-emphasised, and cleared on a counter reset
     /// because the readings belong to the previous run.
     pub held: Rates,
-    /// `None` marks a break in the series — the first tick, or a counter reset — and renders as a
-    /// gap rather than a fake zero.
-    pub decode_history: VecDeque<Option<f64>>,
-    pub prefill_history: VecDeque<Option<f64>>,
+    /// The sparkline series, bucketed on wall-clock rather than on ticks — see [`crate::trace`].
+    trace: Trace,
     /// Throughput measured from `/slots` between scrapes. Unlike the `/metrics` counters this
     /// moves *during* a request, so it is what drives the traces.
     pub live_decode_tps: Option<f64>,
@@ -74,7 +74,6 @@ pub struct ModelState {
     prev_slots_at: Option<Instant>,
     /// True while any slot is mid-request, which is when the live rates mean anything.
     pub processing: bool,
-    history: usize,
 }
 
 /// The two `/slots` counters that advance in real time.
@@ -94,13 +93,17 @@ impl App {
             scroll: 0,
             content_height: 0,
             viewport_height: 0,
-            history: cfg.history,
+            grid: Grid::new(
+                Instant::now(),
+                Duration::from_millis(cfg.bucket_ms),
+                cfg.history,
+            ),
         }
     }
 
     /// Merge a completed poll into state, preserving per-model history across ticks.
     pub fn apply(&mut self, snap: ServerSnapshot) {
-        let history = self.history;
+        let grid = self.grid;
         let Some(server) = self.servers.get_mut(snap.index) else {
             return;
         };
@@ -120,7 +123,7 @@ impl App {
             let existing = server.models.iter().position(|m| m.id == scrape.id);
             let mut state = match existing {
                 Some(i) => server.models.remove(i),
-                None => ModelState::new(&scrape.id, history),
+                None => ModelState::new(&scrape.id, grid),
             };
             state.meta = scrape.meta;
             state.props = scrape.props;
@@ -191,7 +194,7 @@ impl ServerState {
 }
 
 impl ModelState {
-    fn new(id: &str, history: usize) -> Self {
+    fn new(id: &str, grid: Grid) -> Self {
         ModelState {
             id: id.to_string(),
             meta: None,
@@ -205,15 +208,21 @@ impl ModelState {
             tokens_per_decode: None,
             rates: Rates::default(),
             held: Rates::default(),
-            decode_history: VecDeque::new(),
-            prefill_history: VecDeque::new(),
+            trace: Trace::new(grid),
             live_decode_tps: None,
             live_prefill_tps: None,
             prev_slots: BTreeMap::new(),
             prev_slots_at: None,
             processing: false,
-            history,
         }
+    }
+
+    pub fn decode_history(&self) -> &VecDeque<Option<f64>> {
+        self.trace.decode()
+    }
+
+    pub fn prefill_history(&self) -> &VecDeque<Option<f64>> {
+        self.trace.prefill()
     }
 
     /// Fold one `/slots` read into the live traces.
@@ -229,15 +238,14 @@ impl ModelState {
     fn push_slots(&mut self, slots: Option<Vec<Slot>>, at: Instant, reset: bool) {
         let Some(slots) = slots else {
             // The endpoint gave us nothing this tick — almost always llama-server refusing to
-            // answer until the prefill batch in flight finishes. Report the break, but keep
-            // `prev_slots`/`prev_slots_at`: clearing them would leave the next successful read
-            // with no baseline to diff against, and a prefill long enough to stall the endpoint
-            // is exactly the one worth measuring. `slots` and `processing` hold too, so the slot
-            // row doesn't blink out mid-request.
+            // answer until the prefill batch in flight finishes. Leave `prev_slots`/`prev_slots_at`
+            // alone: clearing them would leave the next successful read with no baseline to diff
+            // against, and a prefill long enough to stall the endpoint is exactly the one worth
+            // measuring. The trace is untouched too — the interval isn't over, it just hasn't been
+            // measured yet, and the read that eventually lands will fill it in. `slots` and
+            // `processing` hold so the slot row doesn't blink out mid-request.
             self.live_decode_tps = None;
             self.live_prefill_tps = None;
-            push_capped(&mut self.decode_history, None, self.history);
-            push_capped(&mut self.prefill_history, None, self.history);
             return;
         };
         let cur: BTreeMap<u32, SlotCounters> = slots
@@ -256,22 +264,21 @@ impl ModelState {
         self.processing = !cur.is_empty();
         self.slots = slots;
 
-        let dt = self.prev_slots_at.map(|p| at.duration_since(p).as_secs_f64());
-        match dt.filter(|d| *d > 1e-3).filter(|_| !reset) {
-            Some(dt) => {
+        let since = self.prev_slots_at.filter(|_| !reset);
+        match since.filter(|p| at.duration_since(*p).as_secs_f64() > 1e-3) {
+            Some(prev_at) => {
+                let dt = at.duration_since(prev_at).as_secs_f64();
                 let decoded = delta_sum(&self.prev_slots, &cur, |c| c.decoded as f64);
                 let prefilled = delta_sum(&self.prev_slots, &cur, |c| c.prefilled as f64);
                 self.live_decode_tps = Some(decoded / dt);
                 self.live_prefill_tps = Some(prefilled / dt);
-                push_capped(&mut self.decode_history, Some(decoded / dt), self.history);
-                push_capped(&mut self.prefill_history, Some(prefilled / dt), self.history);
+                // The tokens belong to the whole interval, not to the instant it was read at.
+                self.trace.add(prev_at, at, decoded, prefilled);
             }
             None => {
-                // First read of a run, or the model reloaded: a break, not a zero.
+                // First read of a run, or the model reloaded: nothing comparable to measure.
                 self.live_decode_tps = None;
                 self.live_prefill_tps = None;
-                push_capped(&mut self.decode_history, None, self.history);
-                push_capped(&mut self.prefill_history, None, self.history);
             }
         }
         self.prev_slots = cur;
@@ -389,13 +396,6 @@ fn delta_sum(
         .sum()
 }
 
-fn push_capped(buf: &mut VecDeque<Option<f64>>, v: Option<f64>, cap: usize) {
-    if buf.len() == cap {
-        buf.pop_front();
-    }
-    buf.push_back(v);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,12 +436,18 @@ mod tests {
     }
 
     impl Ticker {
+        /// One-second buckets, so a tick maps to a cell and these tests stay about the slot
+        /// deltas. Bucketing itself is covered in [`crate::trace`].
         fn new() -> Self {
-            Self::with(&Config::default())
+            Self::with(&Config::from_toml_str("bucket_ms = 1000\n").unwrap())
         }
 
         fn with(cfg: &Config) -> Self {
-            Ticker { app: App::new(cfg), base: Instant::now(), n: 0 }
+            let app = App::new(cfg);
+            // Tick on the grid's own boundaries; a tick straddling two buckets is the trace
+            // module's business, not this one's.
+            let base = app.grid.epoch;
+            Ticker { app, base, n: 0 }
         }
 
         fn tick(&mut self, sample: Option<Sample>, slots: Vec<Slot>) {
@@ -490,11 +496,10 @@ mod tests {
         let m = t.model();
         assert!(m.processing);
         assert_eq!(m.live_decode_tps, Some(13.0), "25 - 12 tokens in one second");
-        // Two live samples so far; the first read had no baseline.
-        assert_eq!(m.decode_history.back(), Some(&Some(13.0)));
-        assert_eq!(m.decode_history.len(), 3);
-        assert_eq!(m.decode_history[0], None);
-        assert_eq!(m.decode_history[1], Some(12.0));
+        // Two measured intervals so far; the first read had no baseline, so it opened no bucket.
+        assert_eq!(m.decode_history().back(), Some(&Some(13.0)));
+        assert_eq!(m.decode_history().len(), 2);
+        assert_eq!(m.decode_history()[0], Some(12.0));
         // The aggregate counters have committed nothing, and must not be invented.
         assert!(m.rates.decode_tps.is_none());
     }
@@ -524,15 +529,19 @@ mod tests {
         {
             let m = t.model();
             assert!(m.stalled);
-            assert_eq!(m.prefill_history.back(), Some(&None), "a stall is a gap, not a zero");
+            // The stalled interval isn't over — it just hasn't been measured — so the trace
+            // holds rather than publishing anything for it.
+            assert!(m.prefill_history().is_empty());
             // The slot row holds rather than blinking out mid-request.
             assert!(m.processing);
             assert_eq!(m.slots.len(), 1);
         }
         t.tick(Some(flat), vec![busy(0, 0, 8192)]);
         let m = t.model();
-        // 6144 tokens across the three seconds since the last read that landed.
+        // 6144 tokens across the three seconds since the last read that landed...
         assert_eq!(m.live_prefill_tps, Some(2048.0));
+        // ...spread evenly over those three seconds rather than spiked into the last one.
+        assert_eq!(m.prefill_history(), &vec![Some(2048.0); 3]);
     }
 
     #[test]
@@ -564,7 +573,7 @@ mod tests {
         let m = t.model();
         assert!(!m.processing && m.is_idle());
         // The trace shows the lull truthfully...
-        assert_eq!(m.decode_history.back(), Some(&Some(0.0)));
+        assert_eq!(m.decode_history().back(), Some(&Some(0.0)));
         // ...and the exact per-request rate is retained for the readout.
         assert_eq!(m.held.decode_tps, Some(50.0));
     }
@@ -589,7 +598,9 @@ mod tests {
         // The child restarted: counters back near zero.
         t.tick(Some(sample(5.0, 0.5)), vec![busy(0, 5, 16)]);
         let m = t.model();
-        assert_eq!(m.decode_history.back(), Some(&None), "reset must record a gap");
+        // A reset leaves the interval unmeasured, so the trace repeats rather than inventing a
+        // rate across two different processes.
+        assert_eq!(m.decode_history().back(), Some(&Some(100.0)));
         assert!(m.rates.decode_tps.is_none());
         assert_eq!(m.held.decode_tps, None, "held readings describe a process that is gone");
 
@@ -620,7 +631,7 @@ mod tests {
             t.tick(Some(sample(0.0, 0.0)), vec![busy(0, i * 10, 16)]);
         }
         assert_eq!(t.app.servers[0].models.len(), 1, "one model, not ten");
-        assert_eq!(t.model().decode_history.len(), 4);
+        assert_eq!(t.model().decode_history().len(), 4);
         assert_eq!(t.model().live_decode_tps, Some(10.0));
     }
 
