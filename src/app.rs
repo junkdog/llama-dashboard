@@ -226,7 +226,20 @@ impl ModelState {
     /// first delta would be measured against residue from the slot's previous request — a slot
     /// entering prefill still reports the last request's `n_decoded` (observed: 1041) until
     /// generation starts.
-    fn push_slots(&mut self, slots: Vec<Slot>, at: Instant, reset: bool) {
+    fn push_slots(&mut self, slots: Option<Vec<Slot>>, at: Instant, reset: bool) {
+        let Some(slots) = slots else {
+            // The endpoint gave us nothing this tick — almost always llama-server refusing to
+            // answer until the prefill batch in flight finishes. Report the break, but keep
+            // `prev_slots`/`prev_slots_at`: clearing them would leave the next successful read
+            // with no baseline to diff against, and a prefill long enough to stall the endpoint
+            // is exactly the one worth measuring. `slots` and `processing` hold too, so the slot
+            // row doesn't blink out mid-request.
+            self.live_decode_tps = None;
+            self.live_prefill_tps = None;
+            push_capped(&mut self.decode_history, None, self.history);
+            push_capped(&mut self.prefill_history, None, self.history);
+            return;
+        };
         let cur: BTreeMap<u32, SlotCounters> = slots
             .iter()
             .filter(|s| s.is_processing)
@@ -305,15 +318,16 @@ impl ModelState {
         }
     }
 
-    /// The processing slot with the most context in play — the one worth showing a bar for.
+    /// Every slot mid-request, fullest first — one bar each. The `n/m` in the slots row counts
+    /// these, so showing only one of them contradicts the line directly above it.
     ///
     /// Idle slots are excluded deliberately: they retain the previous request's counters, so
     /// including them would report occupancy for a slot that finished long ago.
-    pub fn active_slot(&self) -> Option<&Slot> {
-        self.slots
-            .iter()
-            .filter(|s| s.is_processing)
-            .max_by_key(|s| s.context_fill().map_or(0, |(used, _)| used))
+    pub fn active_slots(&self) -> Vec<&Slot> {
+        let mut busy: Vec<&Slot> = self.slots.iter().filter(|s| s.is_processing).collect();
+        // Fullest first, then by id so the row order is stable between ticks.
+        busy.sort_by_key(|s| (std::cmp::Reverse(s.context_fill().map_or(0, |(used, _)| used)), s.id));
+        busy
     }
 
     /// Quantisation, from `/props` when it has arrived and the inventory meta otherwise.
@@ -431,6 +445,15 @@ mod tests {
         }
 
         fn tick(&mut self, sample: Option<Sample>, slots: Vec<Slot>) {
+            self.scrape(sample, Some(slots), false);
+        }
+
+        /// A tick where the `/slots` request never came back — llama-server mid-prefill-batch.
+        fn stalled_tick(&mut self) {
+            self.scrape(None, None, true);
+        }
+
+        fn scrape(&mut self, sample: Option<Sample>, slots: Option<Vec<Slot>>, stalled: bool) {
             self.n += 1;
             self.app.apply(ServerSnapshot {
                 index: 0,
@@ -444,7 +467,7 @@ mod tests {
                     slots,
                     props: None,
                     error: None,
-                    stalled: false,
+                    stalled,
                 }],
             });
         }
@@ -486,6 +509,30 @@ mod tests {
         assert_eq!(m.live_prefill_tps, Some(2048.0));
         // Nothing generated yet during prefill — a truthful zero, not a gap.
         assert_eq!(m.live_decode_tps, Some(0.0));
+    }
+
+    #[test]
+    fn a_stalled_slots_read_keeps_the_baseline_it_will_need() {
+        // llama-server answers /slots between physical batches, so a prefill over a long context
+        // stalls the endpoint for seconds. Dropping the baseline on those ticks left the next
+        // successful read with nothing to diff against, and the whole prefill read as 0 tok/s.
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 2048)]);
+        t.stalled_tick();
+        t.stalled_tick();
+        {
+            let m = t.model();
+            assert!(m.stalled);
+            assert_eq!(m.prefill_history.back(), Some(&None), "a stall is a gap, not a zero");
+            // The slot row holds rather than blinking out mid-request.
+            assert!(m.processing);
+            assert_eq!(m.slots.len(), 1);
+        }
+        t.tick(Some(flat), vec![busy(0, 0, 8192)]);
+        let m = t.model();
+        // 6144 tokens across the three seconds since the last read that landed.
+        assert_eq!(m.live_prefill_tps, Some(2048.0));
     }
 
     #[test]
@@ -598,12 +645,25 @@ mod tests {
     }
 
     #[test]
+    fn every_busy_slot_gets_a_bar_fullest_first() {
+        // `slots 2/4` in the row above counts the busy slots, so rendering only one of them
+        // contradicts it.
+        let mut t = Ticker::new();
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 10, 100), busy(2, 10, 900), idle(1, 9000)]);
+        let m = t.model();
+        assert_eq!(m.busy_slots(), 2);
+        assert_eq!(m.active_slots().iter().map(|s| s.id).collect::<Vec<_>>(), vec![2, 0]);
+    }
+
+    #[test]
     fn context_fill_tracks_the_busiest_processing_slot() {
         let mut t = Ticker::new();
         t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 100, 500), idle(1, 9000)]);
         // 500 prefilled + 100 generated, and the idle slot's residue is ignored.
-        assert_eq!(t.model().active_slot().and_then(Slot::context_fill), Some((600, 4096)));
-        assert_eq!(t.model().active_slot().map(|s| s.id), Some(0));
+        let active = t.model().active_slots();
+        assert_eq!(active.len(), 1, "the idle slot's residue is not occupancy");
+        assert_eq!(active[0].context_fill(), Some((600, 4096)));
+        assert_eq!(active[0].id, 0);
     }
 
     #[test]
@@ -640,7 +700,7 @@ mod tests {
                 at: Instant::now(),
                 meta: None,
                 sample: Some(sample(1.0, 1.0)),
-                slots: Vec::new(),
+                slots: Some(Vec::new()),
                 props: None,
                 error: None,
                 stalled: false,

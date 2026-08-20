@@ -58,7 +58,11 @@ pub struct ModelScrape {
     pub at: Instant,
     pub meta: Option<crate::models::ModelMeta>,
     pub sample: Option<Sample>,
-    pub slots: Vec<Slot>,
+    /// `None` when the endpoint did not answer at all, which is *not* the same as "no slots":
+    /// llama-server will not service `/slots` until the physical batch it is chewing on finishes,
+    /// so a long prefill routinely stalls it for seconds. Folding that in as an empty slot set
+    /// would throw away the counters the next read has to diff against.
+    pub slots: Option<Vec<Slot>>,
     pub props: Option<Props>,
     /// A real failure worth showing, as opposed to a "not loaded" skip.
     pub error: Option<String>,
@@ -115,20 +119,25 @@ fn scrape_loop(
     let mut props_cache: Vec<(String, Props)> = Vec::new();
 
     while !control.quit.load(Ordering::Relaxed) {
+        // The deadline is measured from the *start* of the tick, not from when the poll returns.
+        // A busy model can hold its endpoints for seconds, and sleeping a full interval on top of
+        // that stretched the period to `poll + interval` — enough for one dispatcher's trace to
+        // fall visibly behind another's over the same wall-clock. An overrunning poll simply
+        // re-ticks immediately, so the thread paces itself to whatever the server can serve.
+        let deadline = Instant::now() + interval;
         if !control.paused.load(Ordering::Relaxed) {
             let snapshot = poll_once(index, &client, &mut props_cache);
             if tx.send(snapshot).is_err() {
                 return; // UI is gone.
             }
         }
-        sleep_until_tick(control, interval);
+        sleep_until_tick(control, deadline);
     }
 }
 
-/// Sleep out the interval in short steps so pause, refresh and quit stay responsive.
-fn sleep_until_tick(control: &Control, interval: Duration) {
+/// Sleep out the rest of the tick in short steps so pause, refresh and quit stay responsive.
+fn sleep_until_tick(control: &Control, deadline: Instant) {
     const STEP: Duration = Duration::from_millis(50);
-    let deadline = Instant::now() + interval;
     let seen = control.refresh.load(Ordering::Relaxed);
     while Instant::now() < deadline {
         thread::sleep(STEP.min(deadline.saturating_duration_since(Instant::now())));
@@ -202,6 +211,20 @@ fn poll_once(
 }
 
 fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
+    // Issued together, not one after the other. Both endpoints are answered between physical
+    // batches, so against a model mid-prefill each one blocks for the length of a batch —
+    // sequentially that is two batches of latency per tick, and half the samples in the traces.
+    // Concurrently they wait out the same batch.
+    let (metrics_read, slots_read) = thread::scope(|scope| {
+        let metrics = scope.spawn(|| client.metrics(&entry.id));
+        let slots = scope.spawn(|| client.slots(&entry.id));
+        // A panicking child here is a bug in this crate, not a server condition.
+        (
+            metrics.join().expect("metrics scrape thread panicked"),
+            slots.join().expect("slots scrape thread panicked"),
+        )
+    });
+
     let mut error = None;
     let mut stalled = false;
     let mut note = |e: anyhow::Error| {
@@ -210,7 +233,7 @@ fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
         }
     };
 
-    let sample = match client.metrics(&entry.id) {
+    let sample = match metrics_read {
         Ok(Scraped::Ok(body)) => Some(Sample::parse(&body)),
         // Raced with an unload — skip, don't surface.
         Ok(Scraped::NotLoaded) => None,
@@ -223,16 +246,16 @@ fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
             None
         }
     };
-    let slots = match client.slots(&entry.id) {
-        Ok(Scraped::Ok(s)) => s,
-        Ok(Scraped::NotLoaded) => Vec::new(),
+    let slots = match slots_read {
+        Ok(Scraped::Ok(s)) => Some(s),
+        Ok(Scraped::NotLoaded) => None,
         Ok(Scraped::TimedOut) => {
             stalled = true;
-            Vec::new()
+            None
         }
         Err(e) => {
             note(e);
-            Vec::new()
+            None
         }
     };
 

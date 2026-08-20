@@ -23,7 +23,10 @@ poll_interval_ms = 1000
 history = 120
 
 # One [[server]] block per llama-server dispatcher. Defining any block replaces this list
-# wholesale. `name` and `url` are required; `timeout_ms` defaults to 2000.
+# wholesale. `name` and `url` are required; `timeout_ms` defaults to 15000. It has to be far
+# longer than the poll interval: llama-server only services /slots and /metrics between physical
+# batches, so a prefill over a long context blocks them for seconds at a time. A timeout short
+# enough to trip on that turns the whole prefill into a run of gaps.
 
 [[server]]
 name = "rocm"
@@ -85,8 +88,12 @@ const fn default_poll_interval_ms() -> u64 {
 const fn default_history() -> usize {
     120
 }
+/// Deliberately much longer than the poll interval. A per-model request is answered between
+/// physical batches, so it stalls for as long as the batch in flight takes — measured at ~3.5 s
+/// per 2048-token batch at 30k of context, and it grows from there. Timing out mid-prefill is
+/// what a stalled request usually means, not a broken endpoint.
 const fn default_timeout_ms() -> u64 {
-    2000
+    15_000
 }
 
 impl Config {
@@ -161,7 +168,7 @@ mod tests {
         assert_eq!(cfg.servers.len(), 2);
         assert_eq!(cfg.servers[0].name, "rocm");
         assert_eq!(cfg.servers[1].url, "http://127.0.0.1:11437");
-        assert_eq!(cfg.servers[0].timeout_ms, 2000);
+        assert_eq!(cfg.servers[0].timeout_ms, 15_000);
     }
 
     #[test]

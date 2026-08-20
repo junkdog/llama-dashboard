@@ -53,7 +53,7 @@ url  = "http://127.0.0.1:11435"
 [[server]]
 name       = "vulkan"
 url        = "http://127.0.0.1:11437"
-timeout_ms = 2000           # optional, per-server
+timeout_ms = 15000          # optional, per-server; must outlast one prefill batch
 ```
 
 Defining any `[[server]]` replaces the built-in list wholesale.
@@ -94,7 +94,7 @@ Reading conventions:
 
 ## Findings that contradict the reference doc
 
-Both verified live against build `b10327-69bf64379` and pinned by tests.
+All verified live against build `b10327-69bf64379` and pinned by tests.
 
 **1. `created` is not a load time.** `llama-server-metrics-api.md` §4.1 describes it as "unix
 seconds; load time for loaded models". On this build every entry — loaded, unloaded, and the
@@ -136,7 +136,18 @@ Two traps in the live counters, both handled:
   baseline, and suppressed until a request has committed. (`n_decode_total` does not advance while
   idle, so the baseline isn't diluted.)
 
-**4. `n_prompt_tokens` is the context occupancy — don't add `n_decoded` to it.** §5 gives context
+**4. The per-model endpoints stall for the length of a prefill batch.** Not covered by the doc.
+`/slots`, `/metrics` and `/props` are answered between physical batches, so while a prompt is
+being prefilled they simply do not return. Measured against a 30k-token prompt on
+`qwen3.6-35B-A3B-UD-Q8_K_XL`: request latency rose from ~5 ms idle to **1.9 s** on the first
+2048-token batch and climbed to **3.6 s** by the last, tracking the growing attention window; the
+whole prefill ran ~700 tok/s over 42 s. `timeout_ms` therefore has to be sized against a batch,
+not against the poll interval — the old 2000 ms default timed out on *every* tick of a long
+prefill, and the prefill trace was a run of gaps reading 0.0 tok/s. A stalled read now also holds
+the previous slot counters instead of clearing them, so the next read that lands still has a
+baseline to diff against.
+
+**5. `n_prompt_tokens` is the context occupancy — don't add `n_decoded` to it.** §5 gives context
 fill as `(n_prompt_tokens + next_token[0].n_decoded) / n_ctx`. Live, `n_prompt_tokens` already
 climbs one-for-one with each generated token (16-token prompt → 20/133/260 at n_decoded
 4/117/244), so that formula double-counts generation. Worse, during prefill it adds the previous

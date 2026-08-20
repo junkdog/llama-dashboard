@@ -218,9 +218,7 @@ fn model_lines(
         out.push(slots_line(model));
         // Only a slot that is actually processing has meaningful occupancy; an idle one still
         // carries the previous request's numbers.
-        if let Some(slot) = model.active_slot() {
-            out.push(slot_line(slot, w));
-        }
+        out.extend(model.active_slots().into_iter().map(|slot| slot_line(slot, w)));
     }
 }
 
