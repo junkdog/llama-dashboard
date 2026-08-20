@@ -21,6 +21,10 @@ use crate::models::{ModelEntry, ModelsResponse, Props, SYNTHETIC_DEFAULT_ID, Slo
 pub enum Scraped<T> {
     Ok(T),
     NotLoaded,
+    /// The dispatcher accepted the request but did not answer within `timeout_ms`. That is what a
+    /// model load looks like from here — the server is single-threaded across the load — so it is
+    /// a transient state to decorate, not a failure to report.
+    TimedOut,
 }
 
 pub struct ServerClient {
@@ -79,6 +83,7 @@ impl ServerClient {
     pub fn slots(&self, id: &str) -> Result<Scraped<Vec<Slot>>> {
         match self.get_model("slots", id)? {
             Scraped::NotLoaded => Ok(Scraped::NotLoaded),
+            Scraped::TimedOut => Ok(Scraped::TimedOut),
             Scraped::Ok(body) => Ok(Scraped::Ok(
                 serde_json::from_str(&body).context("decoding /slots")?,
             )),
@@ -88,6 +93,7 @@ impl ServerClient {
     pub fn props(&self, id: &str) -> Result<Scraped<Props>> {
         match self.get_model("props", id)? {
             Scraped::NotLoaded => Ok(Scraped::NotLoaded),
+            Scraped::TimedOut => Ok(Scraped::TimedOut),
             Scraped::Ok(body) => Ok(Scraped::Ok(
                 serde_json::from_str(&body).context("decoding /props")?,
             )),
@@ -102,8 +108,13 @@ impl ServerClient {
             .http
             .get(&url)
             .query(&[("model", id), ("autoload", "false")])
-            .send()
-            .with_context(|| format!("GET {url}?model={id}"))?;
+            .send();
+        let resp = match resp {
+            Ok(resp) => resp,
+            // A stalled read is the dispatcher busy loading, not a broken endpoint.
+            Err(e) if e.is_timeout() => return Ok(Scraped::TimedOut),
+            Err(e) => return Err(e).with_context(|| format!("GET {url}?model={id}")),
+        };
         Self::body_or_skip(&url, id, resp)
     }
 

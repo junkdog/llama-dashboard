@@ -107,7 +107,7 @@ pub struct Slot {
     pub id_task: Option<i64>,
     #[serde(default)]
     pub n_prompt_tokens: Option<u64>,
-    #[allow(dead_code, reason = "asserted in tests as the idle-residue marker; not rendered")]
+    /// Prefill progress. Live during prefill; retains the previous request's value while idle.
     #[serde(default)]
     pub n_prompt_tokens_processed: Option<u64>,
     #[serde(default)]
@@ -135,16 +135,30 @@ impl Slot {
 
     /// Tokens occupying the context window, and the window size.
     ///
-    /// Meaningful **only while processing**: on an idle slot the residue reads
-    /// `n_prompt_tokens = 0` alongside `n_prompt_tokens_processed = 9147`, so the usual
-    /// `(prompt + decoded) / n_ctx` would report an empty context for a slot that just ran.
+    /// `n_prompt_tokens` is the occupancy directly — verified live, it tracks prefill batch by
+    /// batch (2048 at a time) and then climbs one-for-one with each generated token. The doc's
+    /// `(n_prompt_tokens + n_decoded) / n_ctx` therefore double-counts generation, and during
+    /// prefill adds `n_decoded` left over from the *previous* request on top of that.
+    ///
+    /// Meaningful **only while processing**: an idle slot's residue reads `n_prompt_tokens = 0`
+    /// alongside `n_prompt_tokens_processed = 9147`.
     pub fn context_fill(&self) -> Option<(u64, u64)> {
         if !self.is_processing || self.n_ctx == 0 {
             return None;
         }
-        let prompt = self.n_prompt_tokens?;
-        let decoded = self.next_token().map_or(0, |n| n.n_decoded.max(0) as u64);
-        Some((prompt + decoded, self.n_ctx))
+        Some((self.n_prompt_tokens?, self.n_ctx))
+    }
+
+    /// Tokens generated so far on this slot, live. This is the counter that actually moves during
+    /// generation — the aggregate `/metrics` token counters only commit when a request finishes.
+    pub fn decoded(&self) -> Option<i64> {
+        Some(self.next_token()?.n_decoded)
+    }
+
+    /// Prompt tokens prefilled so far, live. Advances in physical-batch steps during prefill and
+    /// then holds flat for the rest of the request.
+    pub fn prefilled(&self) -> Option<u64> {
+        self.n_prompt_tokens_processed
     }
 
     /// Fraction of the prompt served from the prefix cache, while processing.
@@ -248,10 +262,28 @@ mod tests {
     fn busy_slot_derives_fill_progress_and_cache() {
         let slots: Vec<Slot> = serde_json::from_str(BUSY_SLOT).unwrap();
         let s = &slots[0];
-        assert_eq!(s.context_fill(), Some((187, 4096))); // 100 prompt + 87 decoded
+        // n_prompt_tokens is the occupancy already; adding n_decoded would report 187.
+        assert_eq!(s.context_fill(), Some((100, 4096)));
+        assert_eq!(s.decoded(), Some(87));
+        assert_eq!(s.prefilled(), Some(20));
         assert_eq!(s.cache_hit_rate(), Some(0.25));
         let p = s.progress().unwrap();
         assert!((p - 87.0 / 250.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn context_fill_does_not_double_count_generation() {
+        // Captured shape from a live generation: n_prompt_tokens climbs one-for-one with
+        // n_decoded off a 16-token prompt, so it already includes what has been generated.
+        for (decoded, prompt) in [(4, 20), (117, 133), (244, 260)] {
+            let json = format!(
+                r#"[{{"id":0,"n_ctx":262144,"speculative":true,"is_processing":true,
+                      "n_prompt_tokens":{prompt},"n_prompt_tokens_processed":16,
+                      "next_token":[{{"n_remain":10,"n_decoded":{decoded}}}]}}]"#
+            );
+            let slots: Vec<Slot> = serde_json::from_str(&json).unwrap();
+            assert_eq!(slots[0].context_fill(), Some((prompt, 262_144)));
+        }
     }
 
     #[test]

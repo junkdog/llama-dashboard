@@ -6,19 +6,20 @@ load a model, and therefore never evicts the resident one on a `--models-max 1` 
 
 ```
 ┌ llama-dashboard ─────────────────────────────────────────────── b10327-69bf64379 ┐
-│ ● rocm :11435 1/5   ● dead :19999 0/0   ● vulkan :11437 0/21                     │
+│ ● rocm :11435 1/5   ● vulkan :11437 1/21                                         │
 │ ──────────────────────────────────────────────────────────────────────────────── │
 │ ▏rocm · qwen3.6-35B-A3B-UD-Q8_K_XL  Q8_0                     36.4 GiB · 256K ctx │
-│   decode                         ╌▁▁▁▁▁▁▁▁▁█▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁       55.1 tok/s  │
-│   prefill                        ╌▁▁▁▁█▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁      145.2 tok/s  │
-│   MTP  65.0%  pos0 74.8%  pos1 54.7%  tok/dec 2.27                               │
+│   decode                             ╌▇▇█▇█▇▆█▇▆▇   20.9 tok/s                   │
+│   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                   │
+│   MTP  69.9%  pos0 79.1%  pos1 60.6%  tok/dec 2.41                               │
 │   slots ▓░░░ 1/4   queue 0   avg busy/dec 1.04   spec                            │
-│   slot 0 ████░░░░░░░░░░░░░░░░░░░  36087 / 262144   cache 25%   gen 35%           │
+│   slot 1 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  387 / 262144   cache 0%   gen 41%       │
 │ ──────────────────────────────────────────────────────────────────────────────── │
-│ ▏dead · unreachable                                                              │
-│   GET http://127.0.0.1:19999/health — is the disp…Connection refused (os error 1…│
-│ ──────────────────────────────────────────────────────────────────────────────── │
-│ ▏vulkan · (nothing loaded)                                                       │
+│ ▏vulkan · LFM2.5-2.6B-Q8_0                                     2.7 GiB · 64K ctx │
+│   decode                             ╌█▇███████████   45.8 tok/s                 │
+│   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                  │
+│   slots ▓░ 1/2   queue 0   avg busy/dec 1.00                                     │
+│   slot 1 ███████████░░░░░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 1%       │
 └ q quit · jk scroll · p pause · r refresh · ? help ───────────────────────────────┘
 ```
 
@@ -73,9 +74,9 @@ Defining any `[[server]]` replaces the built-in list wholesale.
 
 Per loaded model, on every configured dispatcher:
 
-- **decode / prefill tok/s** — from counter *deltas*, divided by decode/prefill seconds rather
-  than wall clock so idle gaps don't dilute the reading. The `llamacpp:*_tokens_seconds` gauges
-  are lifetime averages and are deliberately never plotted.
+- **decode / prefill tok/s** — measured live from `/slots` while a request is in flight, and from
+  the exact `/metrics` counters once it completes. The `llamacpp:*_tokens_seconds` gauges are
+  lifetime averages and are deliberately never plotted.
 - **MTP acceptance**, overall and per draft position. A collapsing `pos1` is the signal that
   `spec-draft-n-max = 2` has stopped earning its keep.
 - **tok/dec** — tokens per `llama_decode()` call, the end-to-end speculative-decode multiplier
@@ -108,20 +109,38 @@ the metric counters going backwards instead.
 one idle slot read `n_prompt_tokens: 0` alongside `n_prompt_tokens_processed: 9147` — so context
 fill is derived only while `is_processing`.
 
-**3. The counters update on two different schedules.** Not covered by the doc at all.
-`n_decode_total` advances continuously during generation (~25/s); `tokens_predicted_total`,
-`tokens_predicted_seconds_total`, `prompt_*` and every `spec_decode_*` counter are committed in
-one lump when a request *completes*. So:
+**3. The `/metrics` counters commit only at request completion — `/slots` is the live source.**
+Not covered by the doc at all. `tokens_predicted_total`, `tokens_predicted_seconds_total`,
+`prompt_*` and every `spec_decode_*` counter land in one lump when a request *finishes*, so a
+dashboard built on them alone shows a single spike per request and nothing at all while the model
+is actually working.
 
-- ratios between two same-schedule counters (tok/s, MTP acceptance) are exact over one tick —
-  measured 55.1 tok/s and 65.0 % against the server's own per-request timings of 55.1 and 65.0 %;
-- a ratio that *mixes* schedules is not. Tokens-per-decode over a single tick divides a whole
+What does move in real time is `/slots`:
+
+- `next_token[0].n_decoded` climbs token by token;
+- `n_prompt_tokens_processed` climbs in physical-batch steps during prefill (observed: 2048 at a
+  time, 15018 tokens prefilled over 27 s);
+- `llamacpp:n_decode_total` also advances live, though it counts decode calls, not tokens.
+
+So the traces are driven by `/slots` deltas over wall-clock, and the `/metrics` counters supply
+the exact per-request figure once it lands. Verified: 55.6 tok/s live against a final 56.5.
+
+Two traps in the live counters, both handled:
+
+- A slot entering a request still reports the **previous** request's `n_decoded` until generation
+  starts (observed at 1041). A slot only contributes once it has been processing for two
+  consecutive scrapes, so residue is never counted as a burst.
+- Ratios that *mix* the two schedules are meaningless per tick. Tokens-per-decode divides a whole
   request's tokens by the few decode calls that landed in the final tick — observed reporting
-  **23.08** where the true figure was **2.19**. It is computed over a session baseline instead.
-  (`n_decode_total` does not advance while idle, so the baseline isn't diluted by idle time.)
+  **23.08** where the truth was **2.19**, and **0.00** mid-request. It is computed over a session
+  baseline, and suppressed until a request has committed. (`n_decode_total` does not advance while
+  idle, so the baseline isn't diluted.)
 
-This also means throughput arrives as a spike at request completion rather than a live ramp. The
-trace is a spike train by nature of the data source.
+**4. `n_prompt_tokens` is the context occupancy — don't add `n_decoded` to it.** §5 gives context
+fill as `(n_prompt_tokens + next_token[0].n_decoded) / n_ctx`. Live, `n_prompt_tokens` already
+climbs one-for-one with each generated token (16-token prompt → 20/133/260 at n_decoded
+4/117/244), so that formula double-counts generation. Worse, during prefill it adds the previous
+request's stale `n_decoded` on top: a slot 2048 tokens into prefill would report 3089.
 
 ## Development
 
@@ -134,12 +153,25 @@ Tests are pure — no terminal, no network. They cover the Prometheus parser aga
 payloads, rate derivation including the counter-reset guard, the `/slots` idle-residue shape, and
 rendering into a `TestBackend` at sizes down to 1×1.
 
-The safety property — that polling never loads a model — is checked by snapshotting
-`GET /v1/models` on every dispatcher, running the dashboard, and diffing:
+### Verifying the read-only property
 
-```zsh
-snap() { for p in 11435 11437; do curl -s http://127.0.0.1:$p/v1/models \
-  | python3 -c 'import sys,json;[print(m["id"],m["status"]["value"]) for m in sorted(json.load(sys.stdin)["data"],key=lambda m:m["id"])]'; done }
-snap > /tmp/before; ./target/release/llama-dashboard; snap > /tmp/after
-diff /tmp/before /tmp/after
+Snapshotting `/v1/models` before and after a run and diffing is the obvious check, but it is
+*not* conclusive on a box where something else (birb) switches models on demand — a load that
+appears mid-run may not be yours.
+
+The conclusive check is to point a logging pass-through proxy at a dispatcher, run the dashboard
+against the proxy, and inspect what it actually sent. A clean run looks like:
+
 ```
+     86 GET     (and nothing else)
+     28 GET /slots?model=<ID>&autoload=false
+     28 GET /metrics?model=<ID>&autoload=false
+     14 GET /v1/models
+     14 GET /health
+      2 GET /props?model=<ID>&autoload=false
+```
+
+Three invariants to assert: every request is a `GET`; every per-model request carries
+`autoload=false`; and the model ids appearing in those requests are exactly the ones reporting
+`status.value == "loaded"` — never the rest of the inventory. The `/props` count staying at one
+per loaded model, rather than one per tick, shows the load-transition cache is working.

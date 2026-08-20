@@ -1,7 +1,8 @@
 //! Dashboard state and the derivations feeding the UI. No terminal IO lives here, so every
 //! transition below is unit-testable in isolation.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 use crate::config::{Config, ServerConfig};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
@@ -43,6 +44,9 @@ pub struct ModelState {
     pub props: Option<Props>,
     pub slots: Vec<Slot>,
     pub error: Option<String>,
+    /// A per-model endpoint timed out on the last tick — the dispatcher is loading something.
+    /// Rendered as a header decoration; the readings simply hold until it answers again.
+    pub stalled: bool,
     prev: Option<Sample>,
     /// First sample of the current run, for ratios whose counters update on different schedules.
     /// Re-anchored on a counter reset.
@@ -61,7 +65,23 @@ pub struct ModelState {
     /// gap rather than a fake zero.
     pub decode_history: VecDeque<Option<f64>>,
     pub prefill_history: VecDeque<Option<f64>>,
+    /// Throughput measured from `/slots` between scrapes. Unlike the `/metrics` counters this
+    /// moves *during* a request, so it is what drives the traces.
+    pub live_decode_tps: Option<f64>,
+    pub live_prefill_tps: Option<f64>,
+    /// Previous scrape's per-slot counters, restricted to slots that were processing at the time.
+    prev_slots: BTreeMap<u32, SlotCounters>,
+    prev_slots_at: Option<Instant>,
+    /// True while any slot is mid-request, which is when the live rates mean anything.
+    pub processing: bool,
     history: usize,
+}
+
+/// The two `/slots` counters that advance in real time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotCounters {
+    decoded: i64,
+    prefilled: u64,
 }
 
 impl App {
@@ -104,8 +124,14 @@ impl App {
             };
             state.meta = scrape.meta;
             state.props = scrape.props;
-            state.slots = scrape.slots;
             state.error = scrape.error;
+            state.stalled = scrape.stalled;
+            let reset = scrape
+                .sample
+                .as_ref()
+                .zip(state.prev.as_ref())
+                .is_some_and(|(cur, prev)| cur.is_reset_from(prev));
+            state.push_slots(scrape.slots, scrape.at, reset);
             if let Some(sample) = scrape.sample {
                 state.push_sample(sample);
             }
@@ -172,6 +198,7 @@ impl ModelState {
             props: None,
             slots: Vec::new(),
             error: None,
+            stalled: false,
             prev: None,
             baseline: None,
             cur: None,
@@ -180,27 +207,72 @@ impl ModelState {
             held: Rates::default(),
             decode_history: VecDeque::new(),
             prefill_history: VecDeque::new(),
+            live_decode_tps: None,
+            live_prefill_tps: None,
+            prev_slots: BTreeMap::new(),
+            prev_slots_at: None,
+            processing: false,
             history,
         }
     }
 
-    /// Fold one scrape into the series.
+    /// Fold one `/slots` read into the live traces.
     ///
-    /// A counter reset re-baselines and records a gap; an interval where nothing was decoded
-    /// records a truthful zero, so the trace shows activity rather than pretending the last rate
-    /// persisted.
+    /// This is the series the sparklines show. The `/metrics` counters only commit when a request
+    /// *completes*, so a trace built from them is a single spike per request; `/slots` moves token
+    /// by token, which is what "is this thing working right now" actually looks like.
+    ///
+    /// A slot only contributes when it was processing at the previous scrape too. Otherwise the
+    /// first delta would be measured against residue from the slot's previous request — a slot
+    /// entering prefill still reports the last request's `n_decoded` (observed: 1041) until
+    /// generation starts.
+    fn push_slots(&mut self, slots: Vec<Slot>, at: Instant, reset: bool) {
+        let cur: BTreeMap<u32, SlotCounters> = slots
+            .iter()
+            .filter(|s| s.is_processing)
+            .map(|s| {
+                (
+                    s.id,
+                    SlotCounters {
+                        decoded: s.decoded().unwrap_or(0),
+                        prefilled: s.prefilled().unwrap_or(0),
+                    },
+                )
+            })
+            .collect();
+        self.processing = !cur.is_empty();
+        self.slots = slots;
+
+        let dt = self.prev_slots_at.map(|p| at.duration_since(p).as_secs_f64());
+        match dt.filter(|d| *d > 1e-3).filter(|_| !reset) {
+            Some(dt) => {
+                let decoded = delta_sum(&self.prev_slots, &cur, |c| c.decoded as f64);
+                let prefilled = delta_sum(&self.prev_slots, &cur, |c| c.prefilled as f64);
+                self.live_decode_tps = Some(decoded / dt);
+                self.live_prefill_tps = Some(prefilled / dt);
+                push_capped(&mut self.decode_history, Some(decoded / dt), self.history);
+                push_capped(&mut self.prefill_history, Some(prefilled / dt), self.history);
+            }
+            None => {
+                // First read of a run, or the model reloaded: a break, not a zero.
+                self.live_decode_tps = None;
+                self.live_prefill_tps = None;
+                push_capped(&mut self.decode_history, None, self.history);
+                push_capped(&mut self.prefill_history, None, self.history);
+            }
+        }
+        self.prev_slots = cur;
+        self.prev_slots_at = Some(at);
+    }
+
+    /// Fold one `/metrics` scrape in, keeping the exact per-request figures it commits.
     fn push_sample(&mut self, sample: Sample) {
         match self.prev.as_ref().and_then(|p| rates(p, &sample)) {
             Some(r) => {
                 self.held.hold(&r);
-                push_capped(&mut self.decode_history, Some(r.decode_tps.unwrap_or(0.0)), self.history);
-                push_capped(&mut self.prefill_history, Some(r.prefill_tps.unwrap_or(0.0)), self.history);
                 self.rates = r;
             }
             None => {
-                // Either the first sample of a run, or a reset. Both are breaks in the series.
-                push_capped(&mut self.decode_history, None, self.history);
-                push_capped(&mut self.prefill_history, None, self.history);
                 if self.prev.is_some() {
                     self.rates = Rates::default();
                     self.held = Rates::default();
@@ -216,9 +288,9 @@ impl ModelState {
         self.cur = Some(sample);
     }
 
-    /// True when the most recent interval produced no decoding at all.
+    /// True when no slot is mid-request.
     pub fn is_idle(&self) -> bool {
-        self.rates.decode_tps.is_none()
+        !self.processing
     }
 
     pub fn busy_slots(&self) -> usize {
@@ -283,6 +355,26 @@ impl ModelState {
     }
 }
 
+/// Sum the per-slot advance since the previous scrape.
+///
+/// Slots absent from `prev` weren't processing then, so their counters are residue rather than a
+/// baseline and contribute nothing. A counter that went *backwards* means the slot picked up a new
+/// request; that tick is skipped rather than counted from zero, which would attribute the whole
+/// new request to one interval.
+fn delta_sum(
+    prev: &BTreeMap<u32, SlotCounters>,
+    cur: &BTreeMap<u32, SlotCounters>,
+    field: impl Fn(&SlotCounters) -> f64,
+) -> f64 {
+    cur.iter()
+        .filter_map(|(id, c)| {
+            let p = field(prev.get(id)?);
+            let c = field(c);
+            (c >= p).then_some(c - p)
+        })
+        .sum()
+}
+
 fn push_capped(buf: &mut VecDeque<Option<f64>>, v: Option<f64>, cap: usize) {
     if buf.len() == cap {
         buf.pop_front();
@@ -294,161 +386,229 @@ fn push_capped(buf: &mut VecDeque<Option<f64>>, v: Option<f64>, cap: usize) {
 mod tests {
     use super::*;
     use crate::scrape::ModelScrape;
+    use std::time::Duration;
 
     fn sample(predicted: f64, predicted_secs: f64) -> Sample {
-        Sample {
-            predicted_tokens: predicted,
-            predicted_seconds: predicted_secs,
-            ..Sample::default()
-        }
+        Sample { predicted_tokens: predicted, predicted_seconds: predicted_secs, ..Sample::default() }
     }
 
-    fn snapshot(index: usize, id: &str, sample: Option<Sample>) -> ServerSnapshot {
-        ServerSnapshot {
-            index,
-            health: Ok(()),
-            total_models: 5,
-            models: vec![ModelScrape {
-                id: id.to_string(),
-                meta: None,
-                sample,
-                slots: Vec::new(),
-                props: None,
-                error: None,
-            }],
-        }
+    /// A slot mid-request, with the two counters that advance live.
+    fn busy(id: u32, decoded: i64, prefilled: u64) -> Slot {
+        serde_json::from_str(&format!(
+            r#"{{"id":{id},"n_ctx":4096,"speculative":true,"is_processing":true,
+                 "n_prompt_tokens":{},"n_prompt_tokens_processed":{prefilled},
+                 "n_prompt_tokens_cache":0,
+                 "next_token":[{{"n_remain":10,"n_decoded":{decoded}}}]}}"#,
+            prefilled + decoded.max(0) as u64
+        ))
+        .unwrap()
     }
 
-    fn app() -> App {
-        App::new(&Config::default())
+    /// An idle slot still carrying the previous request's counters.
+    fn idle(id: u32, residue_decoded: i64) -> Slot {
+        serde_json::from_str(&format!(
+            r#"{{"id":{id},"n_ctx":4096,"speculative":true,"is_processing":false,
+                 "n_prompt_tokens":0,"n_prompt_tokens_processed":9147,
+                 "next_token":[{{"n_remain":0,"n_decoded":{residue_decoded}}}]}}"#
+        ))
+        .unwrap()
+    }
+
+    /// Drives an `App` one scrape at a time, one second apart.
+    struct Ticker {
+        app: App,
+        base: Instant,
+        n: u64,
+    }
+
+    impl Ticker {
+        fn new() -> Self {
+            Self::with(&Config::default())
+        }
+
+        fn with(cfg: &Config) -> Self {
+            Ticker { app: App::new(cfg), base: Instant::now(), n: 0 }
+        }
+
+        fn tick(&mut self, sample: Option<Sample>, slots: Vec<Slot>) {
+            self.n += 1;
+            self.app.apply(ServerSnapshot {
+                index: 0,
+                health: Ok(()),
+                total_models: 5,
+                models: vec![ModelScrape {
+                    id: "m".to_string(),
+                    at: self.base + Duration::from_secs(self.n),
+                    meta: None,
+                    sample,
+                    slots,
+                    props: None,
+                    error: None,
+                    stalled: false,
+                }],
+            });
+        }
+
+        fn model(&self) -> &ModelState {
+            &self.app.servers[0].models[0]
+        }
     }
 
     #[test]
-    fn first_sample_records_a_gap_then_rates_follow() {
-        let mut app = app();
-        app.apply(snapshot(0, "m", Some(sample(0.0, 0.0))));
-        let m = &app.servers[0].models[0];
-        // Nothing to difference against yet.
-        assert_eq!(m.decode_history.as_slices().0, &[None]);
+    fn live_throughput_comes_from_slots_during_a_request() {
+        // The whole point: /metrics commits nothing until the request ends, so the trace has to be
+        // driven by the slot counters, which move token by token.
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 16)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 12, 16)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 25, 16)]);
+
+        let m = t.model();
+        assert!(m.processing);
+        assert_eq!(m.live_decode_tps, Some(13.0), "25 - 12 tokens in one second");
+        // Two live samples so far; the first read had no baseline.
+        assert_eq!(m.decode_history.back(), Some(&Some(13.0)));
+        assert_eq!(m.decode_history.len(), 3);
+        assert_eq!(m.decode_history[0], None);
+        assert_eq!(m.decode_history[1], Some(12.0));
+        // The aggregate counters have committed nothing, and must not be invented.
         assert!(m.rates.decode_tps.is_none());
-
-        app.apply(snapshot(0, "m", Some(sample(100.0, 10.0))));
-        let m = &app.servers[0].models[0];
-        assert_eq!(m.rates.decode_tps, Some(10.0));
-        assert_eq!(m.decode_history.len(), 2);
-        assert_eq!(m.decode_history[1], Some(10.0));
-        assert_eq!(m.held.decode_tps, Some(10.0));
     }
 
     #[test]
-    fn idle_interval_records_zero_but_holds_the_last_rate() {
-        let mut app = app();
-        app.apply(snapshot(0, "m", Some(sample(0.0, 0.0))));
-        app.apply(snapshot(0, "m", Some(sample(100.0, 10.0))));
-        // Nothing decoded this tick.
-        app.apply(snapshot(0, "m", Some(sample(100.0, 10.0))));
-        let m = &app.servers[0].models[0];
-        assert!(m.is_idle());
+    fn prefill_is_measured_live_in_batch_steps() {
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 2048)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 4096)]);
+        let m = t.model();
+        assert_eq!(m.live_prefill_tps, Some(2048.0));
+        // Nothing generated yet during prefill — a truthful zero, not a gap.
+        assert_eq!(m.live_decode_tps, Some(0.0));
+    }
+
+    #[test]
+    fn a_slot_entering_a_request_does_not_count_its_residue() {
+        // A slot beginning prefill still reports the previous request's n_decoded (observed live
+        // at 1041). Counting that as one second of generation would spike the trace.
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![idle(0, 1041)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 1041, 2048)]);
+        assert_eq!(t.model().live_decode_tps, Some(0.0), "residue must not be counted");
+
+        // And when generation actually starts the counter restarts low; that tick is skipped
+        // rather than being read as a negative rate.
+        t.tick(Some(flat.clone()), vec![busy(0, 34, 15018)]);
+        assert_eq!(t.model().live_decode_tps, Some(0.0));
+        t.tick(Some(flat), vec![busy(0, 60, 15018)]);
+        assert_eq!(t.model().live_decode_tps, Some(26.0));
+    }
+
+    #[test]
+    fn going_idle_records_zero_and_holds_the_completed_figure() {
+        let mut t = Ticker::new();
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 0, 16)]);
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 100, 16)]);
+        // Request completes: the counters commit all at once and the slot goes idle.
+        t.tick(Some(sample(100.0, 2.0)), vec![idle(0, 100)]);
+
+        let m = t.model();
+        assert!(!m.processing && m.is_idle());
         // The trace shows the lull truthfully...
         assert_eq!(m.decode_history.back(), Some(&Some(0.0)));
-        // ...while the label can still say what it was last doing.
-        assert_eq!(m.held.decode_tps, Some(10.0));
+        // ...and the exact per-request rate is retained for the readout.
+        assert_eq!(m.held.decode_tps, Some(50.0));
+    }
+
+    #[test]
+    fn concurrent_slots_are_summed() {
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 10, 16), busy(1, 5, 16)]);
+        t.tick(Some(flat), vec![busy(0, 30, 16), busy(1, 20, 16)]);
+        assert_eq!(t.model().live_decode_tps, Some(35.0), "20 + 15");
+        assert_eq!(t.model().busy_slots(), 2);
+    }
+
+    #[test]
+    fn counter_reset_breaks_the_series_instead_of_going_negative() {
+        let mut t = Ticker::new();
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 0, 16)]);
+        t.tick(Some(sample(100.0, 10.0)), vec![busy(0, 100, 16)]);
+        assert_eq!(t.model().rates.decode_tps, Some(10.0));
+
+        // The child restarted: counters back near zero.
+        t.tick(Some(sample(5.0, 0.5)), vec![busy(0, 5, 16)]);
+        let m = t.model();
+        assert_eq!(m.decode_history.back(), Some(&None), "reset must record a gap");
+        assert!(m.rates.decode_tps.is_none());
+        assert_eq!(m.held.decode_tps, None, "held readings describe a process that is gone");
+
+        // The next interval re-baselines cleanly off the post-reset counters.
+        t.tick(Some(sample(25.0, 2.5)), vec![busy(0, 25, 16)]);
+        assert_eq!(t.model().rates.decode_tps, Some(10.0));
     }
 
     #[test]
     fn tokens_per_decode_spans_the_whole_session() {
-        let mut app = app();
-        let s = |pred: f64, dec: f64| Sample {
-            predicted_tokens: pred,
-            n_decode: dec,
-            ..Sample::default()
-        };
-        app.apply(snapshot(0, "m", Some(s(0.0, 0.0))));
-        app.apply(snapshot(0, "m", Some(s(0.0, 124.0)))); // decoding, tokens not committed yet
-        app.apply(snapshot(0, "m", Some(s(300.0, 137.0)))); // request completes, tokens land
-        let v = app.servers[0].models[0].tokens_per_decode.unwrap();
+        let mut t = Ticker::new();
+        let s = |pred: f64, dec: f64| Sample { predicted_tokens: pred, n_decode: dec, ..Sample::default() };
+        t.tick(Some(s(0.0, 0.0)), vec![]);
+        t.tick(Some(s(0.0, 124.0)), vec![]); // decoding; tokens not committed yet
+        t.tick(Some(s(300.0, 137.0)), vec![]); // request completes, tokens land
+        let v = t.model().tokens_per_decode.unwrap();
         // Not 300/13 = 23.08, which a tick-to-tick delta would produce.
         assert!((v - 300.0 / 137.0).abs() < 1e-9, "got {v}");
     }
 
     #[test]
-    fn held_values_are_cleared_by_a_reset() {
-        let mut app = app();
-        app.apply(snapshot(0, "m", Some(sample(0.0, 0.0))));
-        app.apply(snapshot(0, "m", Some(sample(100.0, 10.0))));
-        assert_eq!(app.servers[0].models[0].held.decode_tps, Some(10.0));
-        // The counters restarted: the held reading describes a process that no longer exists.
-        app.apply(snapshot(0, "m", Some(sample(1.0, 0.1))));
-        assert_eq!(app.servers[0].models[0].held.decode_tps, None);
-    }
-
-    #[test]
-    fn counter_reset_breaks_the_series_instead_of_going_negative() {
-        let mut app = app();
-        app.apply(snapshot(0, "m", Some(sample(0.0, 0.0))));
-        app.apply(snapshot(0, "m", Some(sample(100.0, 10.0))));
-        // The child restarted in place: same load generation, counters back near zero.
-        app.apply(snapshot(0, "m", Some(sample(5.0, 0.5))));
-        let m = &app.servers[0].models[0];
-        assert_eq!(m.decode_history.back(), Some(&None), "reset must record a gap");
-        assert!(m.rates.decode_tps.is_none());
-        // And the next interval re-baselines cleanly off the post-reset counters.
-        app.apply(snapshot(0, "m", Some(sample(25.0, 2.5))));
-        assert_eq!(app.servers[0].models[0].rates.decode_tps, Some(10.0));
-    }
-
-    #[test]
-    fn history_accumulates_across_ticks() {
+    fn history_accumulates_across_ticks_and_is_capped() {
         // Regression: identity was once keyed on `created`, which this build sets to the response
-        // wall-clock rather than a load time — so every tick looked like a new model and the
-        // history never grew past one sample.
-        let mut app = app();
-        for i in 0..5 {
-            app.apply(snapshot(0, "m", Some(sample(f64::from(i) * 100.0, f64::from(i) * 10.0))));
-        }
-        let m = &app.servers[0].models[0];
-        assert_eq!(m.decode_history.len(), 5);
-        assert_eq!(m.rates.decode_tps, Some(10.0));
-    }
-
-    #[test]
-    fn history_is_capped_at_the_configured_depth() {
-        let cfg = Config::from_toml_str("history = 3\n").unwrap();
-        let mut app = App::new(&cfg);
+        // wall-clock rather than a load time — so every tick looked like a new model.
+        let cfg = Config::from_toml_str("history = 4\n").unwrap();
+        let mut t = Ticker::with(&cfg);
         for i in 0..10 {
-            app.apply(snapshot(0, "m", Some(sample(f64::from(i) * 10.0, f64::from(i)))));
+            t.tick(Some(sample(0.0, 0.0)), vec![busy(0, i * 10, 16)]);
         }
-        assert_eq!(app.servers[0].models[0].decode_history.len(), 3);
+        assert_eq!(t.app.servers[0].models.len(), 1, "one model, not ten");
+        assert_eq!(t.model().decode_history.len(), 4);
+        assert_eq!(t.model().live_decode_tps, Some(10.0));
     }
 
     #[test]
     fn unloaded_models_disappear_and_health_is_tracked() {
-        let mut app = app();
-        app.apply(snapshot(0, "m", Some(sample(0.0, 0.0))));
-        assert_eq!(app.servers[0].loaded_count(), 1);
-        assert_eq!(app.servers[0].health, Health::Up);
+        let mut t = Ticker::new();
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 0, 16)]);
+        assert_eq!(t.app.servers[0].loaded_count(), 1);
+        assert_eq!(t.app.servers[0].health, Health::Up);
 
-        app.apply(ServerSnapshot {
-            index: 0,
-            health: Ok(()),
-            total_models: 5,
-            models: Vec::new(),
-        });
-        assert_eq!(app.servers[0].loaded_count(), 0);
-        assert_eq!(app.servers[0].total_models, 5);
+        t.app.apply(ServerSnapshot { index: 0, health: Ok(()), total_models: 5, models: Vec::new() });
+        assert_eq!(t.app.servers[0].loaded_count(), 0);
+        assert_eq!(t.app.servers[0].total_models, 5);
 
-        app.apply(ServerSnapshot {
+        t.app.apply(ServerSnapshot {
             index: 0,
             health: Err("connection refused".to_string()),
             total_models: 0,
             models: Vec::new(),
         });
-        assert!(matches!(app.servers[0].health, Health::Down(_)));
+        assert!(matches!(t.app.servers[0].health, Health::Down(_)));
+    }
+
+    #[test]
+    fn context_fill_tracks_the_busiest_processing_slot() {
+        let mut t = Ticker::new();
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 100, 500), idle(1, 9000)]);
+        // 500 prefilled + 100 generated, and the idle slot's residue is ignored.
+        assert_eq!(t.model().active_slot().and_then(Slot::context_fill), Some((600, 4096)));
+        assert_eq!(t.model().active_slot().map(|s| s.id), Some(0));
     }
 
     #[test]
     fn scroll_is_clamped_to_the_rendered_content() {
-        let mut app = app();
+        let mut app = App::new(&Config::default());
         app.content_height = 40;
         app.viewport_height = 10;
         app.scroll_by(1000);
@@ -463,7 +623,6 @@ mod tests {
         app.content_height = 12;
         app.clamp_scroll();
         assert_eq!(app.scroll, 2);
-        // Content that fits has nowhere to scroll.
         app.content_height = 5;
         app.clamp_scroll();
         assert_eq!(app.scroll, 0);
@@ -471,8 +630,22 @@ mod tests {
 
     #[test]
     fn a_snapshot_for_an_unknown_server_is_ignored() {
-        let mut app = app();
-        app.apply(snapshot(99, "m", Some(sample(1.0, 1.0))));
+        let mut app = App::new(&Config::default());
+        app.apply(ServerSnapshot {
+            index: 99,
+            health: Ok(()),
+            total_models: 1,
+            models: vec![ModelScrape {
+                id: "m".to_string(),
+                at: Instant::now(),
+                meta: None,
+                sample: Some(sample(1.0, 1.0)),
+                slots: Vec::new(),
+                props: None,
+                error: None,
+                stalled: false,
+            }],
+        });
         assert!(app.servers.iter().all(|s| s.models.is_empty()));
     }
 }

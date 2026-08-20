@@ -54,12 +54,17 @@ pub struct ServerSnapshot {
 /// support one endpoint and not the other.
 pub struct ModelScrape {
     pub id: String,
+    /// When the per-model endpoints were read, for wall-clock live rates.
+    pub at: Instant,
     pub meta: Option<crate::models::ModelMeta>,
     pub sample: Option<Sample>,
     pub slots: Vec<Slot>,
     pub props: Option<Props>,
     /// A real failure worth showing, as opposed to a "not loaded" skip.
     pub error: Option<String>,
+    /// A per-model endpoint timed out — the dispatcher is busy, almost always loading a model.
+    /// Transient by nature, so it is decorated rather than reported as an error.
+    pub stalled: bool,
 }
 
 /// Spawn one thread per configured dispatcher. Threads exit on [`Control::quit`].
@@ -198,6 +203,7 @@ fn poll_once(
 
 fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
     let mut error = None;
+    let mut stalled = false;
     let mut note = |e: anyhow::Error| {
         if error.is_none() {
             error = Some(format!("{e:#}"));
@@ -208,6 +214,10 @@ fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
         Ok(Scraped::Ok(body)) => Some(Sample::parse(&body)),
         // Raced with an unload — skip, don't surface.
         Ok(Scraped::NotLoaded) => None,
+        Ok(Scraped::TimedOut) => {
+            stalled = true;
+            None
+        }
         Err(e) => {
             note(e);
             None
@@ -216,6 +226,10 @@ fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
     let slots = match client.slots(&entry.id) {
         Ok(Scraped::Ok(s)) => s,
         Ok(Scraped::NotLoaded) => Vec::new(),
+        Ok(Scraped::TimedOut) => {
+            stalled = true;
+            Vec::new()
+        }
         Err(e) => {
             note(e);
             Vec::new()
@@ -224,10 +238,12 @@ fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
 
     ModelScrape {
         id: entry.id.clone(),
+        at: Instant::now(),
         meta: entry.meta.clone(),
         sample,
         slots,
         props: None,
         error,
+        stalled,
     }
 }

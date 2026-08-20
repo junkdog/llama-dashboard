@@ -229,7 +229,13 @@ pub fn tokens_per_decode(base: &Sample, cur: &Sample) -> Option<f64> {
     if cur.is_reset_from(base) {
         return None;
     }
-    ratio(cur.predicted_tokens - base.predicted_tokens, cur.n_decode - base.n_decode)
+    let tokens = cur.predicted_tokens - base.predicted_tokens;
+    // Mid-request the denominator is already climbing while the numerator is still zero, which
+    // would read as a hard 0.00 tokens per decode. Report nothing until a request has committed.
+    if tokens <= EPS {
+        return None;
+    }
+    ratio(tokens, cur.n_decode - base.n_decode)
 }
 
 #[cfg(test)]
@@ -394,6 +400,15 @@ llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 4385
         let v = tokens_per_decode(&base, &done).unwrap();
         assert!((v - 300.0 / 137.0).abs() < 1e-9, "got {v}");
         assert!((v - 2.19).abs() < 0.01);
+    }
+
+    #[test]
+    fn tokens_per_decode_is_absent_mid_request() {
+        // n_decode advances during generation; the token count lands only at the end. Dividing
+        // one by the other in between reports 0.00, which reads as "speculation is doing nothing".
+        let base = Sample::default();
+        let mid = Sample { n_decode: 124.0, ..Sample::default() };
+        assert_eq!(tokens_per_decode(&base, &mid), None);
     }
 
     #[test]

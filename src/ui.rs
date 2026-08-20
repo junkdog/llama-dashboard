@@ -26,6 +26,8 @@ const GAP: char = '╌';
 const FILLED: char = '█';
 const TROUGH: char = '░';
 const BUSY_SLOT: char = '▓';
+/// Header mark for a dispatcher that didn't answer in time — it is busy loading.
+const STALLED: char = '⋯';
 
 const INDENT: &str = "  ";
 /// `"  " + "prefill "` — the widest row label.
@@ -51,20 +53,27 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     let [chips, body] =
         inner.layout(&Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]));
+
+    // The scrollbar gutter is reserved unconditionally. Claiming it only when the content
+    // overflows would reflow every line the moment a model loads, and drawing the bar over the
+    // content eats the last column of every row.
+    let [content, gutter] =
+        body.layout(&Layout::horizontal([Constraint::Fill(1), Constraint::Length(1)]));
+
     frame.render_widget(Paragraph::new(chip_lines(app, chips.width)), chips);
 
-    let lines = body_lines(app, body.width);
+    let lines = body_lines(app, content.width);
     app.content_height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    app.viewport_height = body.height;
+    app.viewport_height = content.height;
     app.clamp_scroll();
-    frame.render_widget(Paragraph::new(Text::from(lines)).scroll((app.scroll, 0)), body);
+    frame.render_widget(Paragraph::new(Text::from(lines)).scroll((app.scroll, 0)), content);
 
     let max_scroll = app.max_scroll();
     if max_scroll > 0 {
         let mut state = ScrollbarState::new(max_scroll as usize).position(app.scroll as usize);
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight).style(theme::border()),
-            body,
+            gutter,
             &mut state,
         );
     }
@@ -185,10 +194,12 @@ fn model_lines(
     }
 
     let spark_w = w.saturating_sub(LABEL_W + RATE_W).clamp(4, 96);
+    // Live figures come from `/slots` while a request is in flight; once it finishes, fall back
+    // to the exact per-request rate the `/metrics` counters commit at completion.
     out.push(rate_line(
         "decode",
         &model.decode_history,
-        model.rates.decode_tps,
+        model.live_decode_tps.filter(|_| model.processing),
         model.held.decode_tps,
         theme::DECODE,
         spark_w,
@@ -196,7 +207,7 @@ fn model_lines(
     out.push(rate_line(
         "prefill",
         &model.prefill_history,
-        model.rates.prefill_tps,
+        model.live_prefill_tps.filter(|_| model.processing),
         model.held.prefill_tps,
         theme::PREFILL,
         spark_w,
@@ -236,6 +247,12 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
     if model.is_sleeping() {
         spans.push(Span::styled("  sleeping", Style::default().fg(theme::YELLOW)));
         used += 10;
+    }
+    // A timed-out scrape is the dispatcher loading a model, not a fault: mark it in the header
+    // and let the readings hold, rather than spending a row on an error that clears itself.
+    if model.stalled {
+        spans.push(Span::styled(format!("  {STALLED}"), Style::default().fg(theme::YELLOW)));
+        used += 3;
     }
 
     let mut right = String::new();
@@ -473,6 +490,10 @@ fn render_help(frame: &mut Frame, area: Rect) {
         })
         .collect();
     lines.push(Line::default());
+    lines.push(Line::from(vec![
+        Span::styled(format!(" {STALLED}  "), Style::default().fg(theme::YELLOW)),
+        Span::styled("scrape timed out — the dispatcher is busy loading", theme::dim()),
+    ]));
     lines.push(Line::from(Span::styled(
         " read-only: this dashboard never loads or unloads a model",
         theme::dim(),
@@ -629,6 +650,7 @@ mod tests {
     use crate::scrape::{ModelScrape, ServerSnapshot};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::time::{Duration, Instant};
 
     fn loaded_sample(predicted: f64, secs: f64) -> Sample {
         Sample {
@@ -648,13 +670,15 @@ mod tests {
 
     fn populated_app() -> App {
         let mut app = App::new(&Config::default());
-        for tick in 0..4 {
+        let base = Instant::now();
+        for tick in 0u32..4 {
             app.apply(ServerSnapshot {
                 index: 0,
                 health: Ok(()),
                 total_models: 5,
                 models: vec![ModelScrape {
                     id: "qwen3.6-35B-A3B-UD-Q8_K_XL".to_string(),
+                    at: base + Duration::from_secs(u64::from(tick) + 1),
                     meta: Some(ModelMeta {
                         n_ctx: 262_144,
                         n_params: 35_000_000_000,
@@ -662,12 +686,14 @@ mod tests {
                         ftype: "Q8_0".to_string(),
                     }),
                     sample: Some(loaded_sample(f64::from(tick) * 250.0, f64::from(tick) * 4.5)),
-                    slots: serde_json::from_str(
-                        r#"[{"id":0,"n_ctx":262144,"speculative":true,"is_processing":true,
-                             "n_prompt_tokens":36000,"n_prompt_tokens_cache":9000,
-                             "next_token":[{"has_next_token":true,"n_remain":163,"n_decoded":87}]},
-                            {"id":1,"n_ctx":262144,"speculative":true,"is_processing":false}]"#,
-                    )
+                    slots: serde_json::from_str(&format!(
+                        r#"[{{"id":0,"n_ctx":262144,"speculative":true,"is_processing":true,
+                             "n_prompt_tokens":36000,"n_prompt_tokens_processed":35900,
+                             "n_prompt_tokens_cache":9000,
+                             "next_token":[{{"has_next_token":true,"n_remain":163,"n_decoded":{}}}]}},
+                            {{"id":1,"n_ctx":262144,"speculative":true,"is_processing":false}}]"#,
+                        tick * 55
+                    ))
                     .unwrap(),
                     props: Some(Props {
                         total_slots: 4,
@@ -678,6 +704,7 @@ mod tests {
                         is_sleeping: false,
                     }),
                     error: None,
+                    stalled: false,
                 }],
             });
         }
@@ -713,6 +740,35 @@ mod tests {
         assert!(out.contains("decode") && out.contains("prefill"));
         assert!(out.contains("(nothing loaded)"), "idle dispatcher is called out");
         assert!(out.contains("tok/dec"));
+    }
+
+    #[test]
+    fn a_stalled_scrape_is_a_header_mark_not_a_row() {
+        let mut app = populated_app();
+        let before = draw(&mut app, 96, 30);
+        app.servers[0].models[0].stalled = true;
+        let after = draw(&mut app, 96, 30);
+        println!("\n{after}\n");
+        assert!(after.contains(STALLED), "the stall is marked in the header");
+        // A model load can take a minute; spending a row on it would push the traces around.
+        assert_eq!(
+            before.lines().filter(|l| !l.trim().is_empty()).count(),
+            after.lines().filter(|l| !l.trim().is_empty()).count(),
+            "the mark must not cost a row"
+        );
+    }
+
+    #[test]
+    fn the_scrollbar_never_eats_content() {
+        let mut app = populated_app();
+        // Force overflow so the scrollbar is drawn.
+        let out = draw(&mut app, 96, 9);
+        assert!(app.max_scroll() > 0, "fixture must overflow for this to mean anything");
+        // The readouts on the right-hand edge survive intact.
+        assert!(out.contains("tok/s"), "rate unit clipped by the gutter");
+        assert!(out.contains("ctx"), "context column clipped by the gutter");
+        // And the bar itself is present, in the reserved gutter.
+        assert!(out.contains('█') || out.contains('▲'));
     }
 
     #[test]
