@@ -1,0 +1,59 @@
+[package]
+name = "llama-dashboard"
+version = "0.1.0"
+edition = "2024"
+description = "Read-only ratatui dashboard for llama-server throughput metrics across multiple dispatchers."
+
+[[bin]]
+name = "llama-dashboard"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+# ratatui re-exports crossterm as `ratatui::crossterm` and ships `ratatui::run()`/`init()`/
+# `restore()`, so there is no separate crossterm dependency to keep in version-lockstep.
+ratatui = "0.30"
+# Blocking + no TLS: every target is plain HTTP on loopback, so rustls/aws-lc-rs and the
+# system-proxy machinery are dead weight. Enable the `tls` feature for an https server.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+dirs = "6"
+
+[features]
+default = []
+tls = ["reqwest/rustls"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unused_variables = "deny"
+unused_imports = "deny"
+
+[lints.clippy]
+cloned_instead_of_copied = "warn"
+flat_map_option = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+large_enum_variant = "warn"
+manual_string_new = "warn"
+needless_return = "warn"
+redundant_closure_for_method_calls = "warn"
+uninlined_format_args = "warn"
+collection_is_never_read = "warn"
+large_types_passed_by_value = "warn"
+needless_pass_by_value = "warn"
+trivially_copy_pass_by_ref = "warn"
+vec_init_then_push = "warn"
+explicit_into_iter_loop = "warn"
+explicit_iter_loop = "warn"
+from_iter_instead_of_collect = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+semicolon_if_nothing_returned = "warn"
+string_add_assign = "warn"
+unused_self = "warn"

@@ -1,0 +1,290 @@
+//! Serde types for the router's JSON endpoints: `/v1/models`, `/slots`, `/props`.
+//!
+//! Deliberately partial — unknown fields are ignored, so the ~40-field sampler dump on each slot
+//! and the multi-kilobyte chat template in `/props` are never materialised.
+
+use serde::Deserialize;
+
+// ---------------------------------------------------------------------------------------------
+// GET /v1/models
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ModelsResponse {
+    pub data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+    /// Unix seconds.
+    ///
+    /// The upstream docs describe this as the model's load time, which would make it a useful
+    /// generation counter. On build `b10327-69bf64379` it is not: every entry — loaded, unloaded,
+    /// and the synthetic `DEFAULT` — carries the *response* wall-clock, changing on every poll.
+    /// Reload detection therefore comes from the metric counters going backwards
+    /// ([`crate::metrics::Sample::is_reset_from`]), not from this field.
+    #[allow(dead_code, reason = "wall-clock on this build, not a load time; see doc comment")]
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub status: ModelStatus,
+    /// `null` unless the model is loaded.
+    #[serde(default)]
+    pub meta: Option<ModelMeta>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelStatus {
+    #[serde(default)]
+    pub value: Status,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[default]
+    Unloaded,
+    Loading,
+    Loaded,
+    Sleeping,
+    Downloading,
+    Failed,
+    /// Forward-compatibility: a state this build doesn't know about must not fail the whole
+    /// inventory parse.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Status {
+    /// Only `loaded` ids may be scraped. Everything else is skipped so a poll can never touch —
+    /// and therefore never autoload — an unloaded model.
+    pub const fn is_loaded(self) -> bool {
+        matches!(self, Status::Loaded)
+    }
+
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelMeta {
+    #[serde(default)]
+    pub n_ctx: u64,
+    #[allow(dead_code, reason = "part of the documented meta payload; not surfaced")]
+    #[serde(default)]
+    pub n_params: u64,
+    /// Bytes resident. The only per-model memory figure the API offers; there is no VRAM reading.
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub ftype: String,
+}
+
+/// The synthetic entry materialised from the `[DEFAULT]` ini section. Never loadable; must be
+/// filtered out of every inventory.
+pub const SYNTHETIC_DEFAULT_ID: &str = "DEFAULT";
+
+// ---------------------------------------------------------------------------------------------
+// GET /slots
+// ---------------------------------------------------------------------------------------------
+
+/// One slot of a loaded model.
+///
+/// Only the first four fields are guaranteed. A slot that has *served a request at some point*
+/// keeps the rest populated even while idle (verified live: all four idle slots of
+/// `qwen3.6-35B-A3B-UD-Q8_K_XL` carried `id_task`/`n_prompt_tokens`/`next_token`), while a
+/// never-used slot carries only the minimal set — hence `Option` on everything else.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Slot {
+    pub id: u32,
+    #[serde(default)]
+    pub n_ctx: u64,
+    #[serde(default)]
+    pub speculative: bool,
+    #[serde(default)]
+    pub is_processing: bool,
+    #[allow(dead_code, reason = "documents the payload; carries no display value")]
+    #[serde(default)]
+    pub id_task: Option<i64>,
+    #[serde(default)]
+    pub n_prompt_tokens: Option<u64>,
+    #[allow(dead_code, reason = "asserted in tests as the idle-residue marker; not rendered")]
+    #[serde(default)]
+    pub n_prompt_tokens_processed: Option<u64>,
+    #[serde(default)]
+    pub n_prompt_tokens_cache: Option<u64>,
+    /// An **array**, not an object — upstream docs disagree with this build. Read `[0]`.
+    #[serde(default)]
+    pub next_token: Option<Vec<NextToken>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NextToken {
+    #[allow(dead_code, reason = "documents the payload; is_processing is the signal used")]
+    #[serde(default)]
+    pub has_next_token: bool,
+    #[serde(default)]
+    pub n_remain: i64,
+    #[serde(default)]
+    pub n_decoded: i64,
+}
+
+impl Slot {
+    fn next_token(&self) -> Option<&NextToken> {
+        self.next_token.as_ref()?.first()
+    }
+
+    /// Tokens occupying the context window, and the window size.
+    ///
+    /// Meaningful **only while processing**: on an idle slot the residue reads
+    /// `n_prompt_tokens = 0` alongside `n_prompt_tokens_processed = 9147`, so the usual
+    /// `(prompt + decoded) / n_ctx` would report an empty context for a slot that just ran.
+    pub fn context_fill(&self) -> Option<(u64, u64)> {
+        if !self.is_processing || self.n_ctx == 0 {
+            return None;
+        }
+        let prompt = self.n_prompt_tokens?;
+        let decoded = self.next_token().map_or(0, |n| n.n_decoded.max(0) as u64);
+        Some((prompt + decoded, self.n_ctx))
+    }
+
+    /// Fraction of the prompt served from the prefix cache, while processing.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        if !self.is_processing {
+            return None;
+        }
+        let total = self.n_prompt_tokens?;
+        let cached = self.n_prompt_tokens_cache?;
+        (total > 0).then(|| cached as f64 / total as f64)
+    }
+
+    /// Generation progress, `decoded / (decoded + remaining)`.
+    pub fn progress(&self) -> Option<f64> {
+        let nt = self.next_token()?;
+        let done = nt.n_decoded.max(0) as f64;
+        let total = done + nt.n_remain.max(0) as f64;
+        (total > 0.0).then(|| done / total)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /props
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Props {
+    #[serde(default)]
+    pub total_slots: u32,
+    #[serde(default)]
+    pub model_ftype: String,
+    #[serde(default)]
+    pub build_info: String,
+    /// Capability probe: when false, grey the throughput panel out rather than erroring.
+    #[serde(default = "yes")]
+    pub endpoint_metrics: bool,
+    #[serde(default = "yes")]
+    pub endpoint_slots: bool,
+    /// Distinguishes resident-but-idle (`--sleep-idle-seconds`) from actively serving.
+    #[serde(default)]
+    pub is_sleeping: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captured live from :11435 — an idle slot that has previously served a request. It carries
+    /// the *full* key set, which the reference doc says only busy slots do. Modelling those fields
+    /// as non-optional would fail here, and modelling context fill without the `is_processing`
+    /// guard would report 0/262144 for a slot that just processed 9147 tokens.
+    const IDLE_SLOT_WITH_RESIDUE: &str = r#"[{
+        "id": 0, "n_ctx": 262144, "speculative": true, "is_processing": false,
+        "id_task": 2572, "n_prompt_tokens": 0, "n_prompt_tokens_processed": 9147,
+        "n_prompt_tokens_cache": 0,
+        "params": {"seed": 4294967295, "temperature": 1.0, "top_k": 20},
+        "next_token": [{"has_next_token": false, "has_new_line": true, "n_remain": 0, "n_decoded": 0}]
+    }]"#;
+
+    /// A never-used slot: the minimal key set the docs describe.
+    const PRISTINE_SLOT: &str =
+        r#"[{"id": 1, "n_ctx": 262144, "speculative": true, "is_processing": false}]"#;
+
+    const BUSY_SLOT: &str = r#"[{
+        "id": 3, "n_ctx": 4096, "speculative": true, "is_processing": true,
+        "id_task": 159, "n_prompt_tokens": 100, "n_prompt_tokens_processed": 20,
+        "n_prompt_tokens_cache": 25,
+        "params": {"seed": 1},
+        "next_token": [{"has_next_token": true, "has_new_line": true, "n_remain": 163, "n_decoded": 87}]
+    }]"#;
+
+    #[test]
+    fn idle_slot_with_residue_parses_and_reports_no_fill() {
+        let slots: Vec<Slot> = serde_json::from_str(IDLE_SLOT_WITH_RESIDUE).unwrap();
+        let s = &slots[0];
+        assert!(!s.is_processing);
+        assert_eq!(s.id_task, Some(2572));
+        assert_eq!(s.n_prompt_tokens_processed, Some(9147));
+        // The residue must not be rendered as live context occupancy.
+        assert_eq!(s.context_fill(), None);
+        assert_eq!(s.cache_hit_rate(), None);
+    }
+
+    #[test]
+    fn pristine_slot_parses_with_everything_absent() {
+        let slots: Vec<Slot> = serde_json::from_str(PRISTINE_SLOT).unwrap();
+        let s = &slots[0];
+        assert_eq!(s.id, 1);
+        assert_eq!(s.id_task, None);
+        assert_eq!(s.n_prompt_tokens, None);
+        assert!(s.next_token.is_none());
+        assert_eq!(s.context_fill(), None);
+        assert_eq!(s.progress(), None);
+    }
+
+    #[test]
+    fn busy_slot_derives_fill_progress_and_cache() {
+        let slots: Vec<Slot> = serde_json::from_str(BUSY_SLOT).unwrap();
+        let s = &slots[0];
+        assert_eq!(s.context_fill(), Some((187, 4096))); // 100 prompt + 87 decoded
+        assert_eq!(s.cache_hit_rate(), Some(0.25));
+        let p = s.progress().unwrap();
+        assert!((p - 87.0 / 250.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn status_round_trips_and_tolerates_unknown_states() {
+        let json = r#"{"data":[
+            {"id":"DEFAULT","status":{"value":"unloaded"},"meta":null},
+            {"id":"a","created":1,"status":{"value":"loaded"},
+             "meta":{"n_ctx":262144,"n_params":27320697856,"size":35765489664,"ftype":"Q8_0"}},
+            {"id":"b","status":{"value":"warp-speed"}}
+        ]}"#;
+        let r: ModelsResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(r.data[0].status.value, Status::Unloaded);
+        assert!(r.data[0].meta.is_none());
+        assert!(r.data[1].status.value.is_loaded());
+        assert_eq!(r.data[1].meta.as_ref().unwrap().size, 35_765_489_664);
+        // An unrecognised state degrades to Unknown instead of failing the inventory.
+        assert_eq!(r.data[2].status.value, Status::Unknown);
+        assert!(!r.data[2].status.value.is_loaded());
+    }
+
+    #[test]
+    fn props_ignores_the_bulky_fields_and_defaults_capabilities() {
+        let json = r#"{"total_slots":4,"model_alias":"m","model_ftype":"Q8_0",
+            "chat_template":"a very long template","chat_template_caps":{"tools":true},
+            "endpoint_metrics":true,"endpoint_slots":true,"is_sleeping":false,
+            "build_info":"b10327-69bf64379"}"#;
+        let p: Props = serde_json::from_str(json).unwrap();
+        assert_eq!(p.total_slots, 4);
+        assert_eq!(p.build_info, "b10327-69bf64379");
+        assert!(p.endpoint_metrics && p.endpoint_slots);
+
+        // Absent capability keys mean "supported", not "off" — otherwise every panel greys out.
+        let bare: Props = serde_json::from_str("{}").unwrap();
+        assert!(bare.endpoint_metrics && bare.endpoint_slots);
+    }
+}
