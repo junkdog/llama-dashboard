@@ -1,8 +1,10 @@
 # llama-dashboard
 
-Live throughput dashboard for one or more `llama-server` dispatchers. Gruvbox-dark, ratatui,
-**strictly read-only** — every request is a `GET` carrying `autoload=false`, so polling can never
-load a model, and therefore never evicts the resident one on a `--models-max 1` dispatcher.
+Live throughput dashboard for one or more `llama-server` dispatchers. Gruvbox-dark, ratatui.
+Polling is **strictly read-only** — every scrape is a `GET` carrying `autoload=false`, so it can
+never load a model, and therefore never evicts the resident one on a `--models-max 1` dispatcher.
+The one exception is `u`: pick a loaded model out of the list and it is unloaded. There is no way
+to *load* one, by design.
 
 ```
 ┌ llama-dashboard ─────────────────────────────────────────────── b10327-69bf64379 ┐
@@ -20,7 +22,7 @@ load a model, and therefore never evicts the resident one on a `--models-max 1` 
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                  │
 │   slots ▓░ 1/2   queue 0   avg busy/dec 1.00                                     │
 │   slot 1 ███████████░░░░░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 1%       │
-└ q quit · jk scroll · p pause · r refresh · ? help ───────────────────────────────┘
+└ q quit · jk scroll · p pause · r refresh · u unload · ? help ────────────────────┘
 ```
 
 ## Install
@@ -68,8 +70,22 @@ Defining any `[[server]]` replaces the built-in list wholesale.
 | `g` `G` | top / bottom |
 | `p` | pause polling |
 | `r` | refresh now |
+| `u` | unload a model — pick it from the list |
 | `?` | help |
-| `q`, `Esc` | quit |
+| `q`, `Esc` | quit (`Esc` closes an overlay first) |
+
+### Unloading
+
+`u` opens a picker listing every loaded model on every dispatcher. Choose one with `jk` + `Enter`
+or by its number and it is unloaded — picking a named row is confirmation enough, so there is no
+second dialog to click through. Each row carries its busy-slot count in red when the model is
+mid-request, which is what the warning would otherwise have said. `Esc`, `q` or `u` closes the
+picker without sending anything. The result lands as a transient message in the status row.
+
+The request goes out on its own thread rather than on a scraper's: a poll can block for seconds on
+a busy dispatcher, and the router serialises the unload behind whatever the model is doing. While
+polling is paused (`p`), the message is the only thing that updates — the model row stays until
+the next scrape.
 
 ## What it shows
 
@@ -181,7 +197,7 @@ Tests are pure — no terminal, no network. They cover the Prometheus parser aga
 payloads, rate derivation including the counter-reset guard, the `/slots` idle-residue shape, and
 rendering into a `TestBackend` at sizes down to 1×1.
 
-### Verifying the read-only property
+### Verifying the request discipline
 
 Snapshotting `/v1/models` before and after a run and diffing is the obvious check, but it is
 *not* conclusive on a box where something else (birb) switches models on demand — a load that
@@ -199,7 +215,12 @@ against the proxy, and inspect what it actually sent. A clean run looks like:
       2 GET /props?model=<ID>&autoload=false
 ```
 
-Three invariants to assert: every request is a `GET`; every per-model request carries
-`autoload=false`; and the model ids appearing in those requests are exactly the ones reporting
-`status.value == "loaded"` — never the rest of the inventory. The `/props` count staying at one
-per loaded model, rather than one per tick, shows the load-transition cache is working.
+Three invariants to assert: the only non-`GET` in a run is `POST /models/unload`, and exactly one
+per model picked; every per-model `GET` carries `autoload=false`; and the model ids appearing in
+those requests are exactly the ones reporting `status.value == "loaded"` — never the rest of the
+inventory. The `/props` count staying at one per loaded model, rather than one per tick, shows the
+load-transition cache is working.
+
+A run in which nobody pressed `u` produces exactly the trace above: `86 GET (and nothing else)`.
+`POST /models/load` must never appear at all — the dashboard cannot load a model, which is what
+keeps it safe to leave running against a `--models-max 1` dispatcher.

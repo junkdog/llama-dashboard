@@ -5,16 +5,26 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, ServerConfig};
+use crate::client::Unloaded;
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
 use crate::models::{ModelMeta, Props, Slot};
 use crate::scrape::ServerSnapshot;
 use crate::trace::{Grid, Trace};
+use crate::unload::{PendingUnload, UnloadOutcome};
 
 pub struct App {
     pub servers: Vec<ServerState>,
     pub should_quit: bool,
     pub paused: bool,
-    pub show_help: bool,
+    pub overlay: Overlay,
+    /// The one transient message slot. `None` most of the time.
+    pub notice: Option<Notice>,
+    /// Chosen unloads waiting for `main` to hand them to the [`crate::unload::Unloader`].
+    ///
+    /// The indirection is not ceremony: it is what keeps `event` free of IO. Its test fixture is
+    /// `Config::default()`, which points at the real loopback dispatchers, so a key handler that
+    /// dialled directly would make `cargo test` fire live unloads at whatever is listening.
+    pub outbox: Vec<PendingUnload>,
     pub scroll: u16,
     /// Rendered body height, published by the UI each frame so scrolling can be clamped.
     pub content_height: u16,
@@ -30,6 +40,65 @@ pub struct ServerState {
     /// Every real id in the inventory, loaded or not — the `1/5` in the status chip.
     pub total_models: usize,
     pub models: Vec<ModelState>,
+}
+
+/// What, if anything, is drawn over the body. Only ever one at a time; nothing nests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Overlay {
+    #[default]
+    None,
+    Help,
+    /// `cursor` indexes [`App::unload_targets`], which is rebuilt from live state on every read —
+    /// so it is clamped on use, never trusted. A model can go away under the cursor at any tick.
+    ///
+    /// There is no confirm step behind this: picking a named row out of a modal list is intent
+    /// enough, and a second dialog only trains the reflex that dismisses it. The row carries the
+    /// busy-slot count so the cost of the choice is on screen at the moment it is made.
+    Picker { cursor: usize },
+}
+
+/// A one-line transient message in the chips row. Deliberately not a body row: an unload notice
+/// must not reflow the traces underneath it, for the same reason a stalled scrape is a header mark
+/// rather than a line of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub kind: NoticeKind,
+    at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// A POST is in flight. Holds until the outcome lands, with a ceiling so a lost thread cannot
+    /// pin it on screen forever.
+    Pending,
+    Done,
+    Failed,
+}
+
+impl NoticeKind {
+    const fn ttl(self) -> Duration {
+        match self {
+            NoticeKind::Pending => Duration::from_secs(300),
+            NoticeKind::Done => Duration::from_secs(6),
+            // An error is the one thing worth reading twice; it outlives a glance away.
+            NoticeKind::Failed => Duration::from_secs(30),
+        }
+    }
+}
+
+impl Notice {
+    fn now(text: impl Into<String>, kind: NoticeKind) -> Self {
+        Notice { text: text.into(), kind, at: Instant::now() }
+    }
+}
+
+/// One row of the unload picker: a loaded model, and where it lives.
+pub struct UnloadTarget<'a> {
+    /// Position in [`App::servers`], which is also the index the scrapers and the unloader key on.
+    pub server: usize,
+    pub server_name: &'a str,
+    pub model: &'a ModelState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +158,9 @@ impl App {
             servers: cfg.servers.iter().map(ServerState::new).collect(),
             should_quit: false,
             paused: false,
-            show_help: false,
+            overlay: Overlay::None,
+            notice: None,
+            outbox: Vec::new(),
             scroll: 0,
             content_height: 0,
             viewport_height: 0,
@@ -174,6 +245,74 @@ impl App {
     /// Re-clamp after a resize or after models unload and the content shrinks.
     pub fn clamp_scroll(&mut self) {
         self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Unload
+    // ------------------------------------------------------------------------------------------
+
+    /// The loaded set of every dispatcher, flattened in body order.
+    ///
+    /// Rebuilt on demand rather than cached when the picker opens: the overlay stays up across
+    /// ticks, and a cached list would go on offering ids that have since gone away.
+    pub fn unload_targets(&self) -> Vec<UnloadTarget<'_>> {
+        self.servers
+            .iter()
+            .enumerate()
+            .flat_map(|(server, s)| {
+                s.models.iter().map(move |model| UnloadTarget {
+                    server,
+                    server_name: &s.name,
+                    model,
+                })
+            })
+            .collect()
+    }
+
+    /// `u`. An empty modal is worse than no modal, so with nothing loaded this says so instead.
+    pub fn open_picker(&mut self) {
+        if self.unload_targets().is_empty() {
+            self.notice = Some(Notice::now("nothing is loaded", NoticeKind::Done));
+        } else {
+            self.overlay = Overlay::Picker { cursor: 0 };
+        }
+    }
+
+    /// Chosen. Issuing the POST is `main`'s job — see [`Self::outbox`].
+    pub fn queue_unload(&mut self, server: usize, id: String) {
+        self.notice = Some(Notice::now(format!("unloading {id}…"), NoticeKind::Pending));
+        self.outbox.push(PendingUnload { server, id });
+    }
+
+    /// Fold one finished request into the notice slot.
+    pub fn apply_unload(&mut self, done: &UnloadOutcome) {
+        let name = self.servers.get(done.server).map_or("", |s| s.name.as_str());
+        let id = &done.id;
+        let (text, kind) = match &done.result {
+            Ok(Unloaded::Done) => (format!("{name} · unloaded {id}"), NoticeKind::Done),
+            // Racing another client to the same unload leaves the user where they wanted to be.
+            Ok(Unloaded::NotLoaded) => {
+                (format!("{name} · {id} was already unloaded"), NoticeKind::Done)
+            }
+            // The router serialises the unload behind the request in flight, so a silent deadline
+            // is "still going". Reporting it as a failure would be a lie the next tick corrects.
+            Ok(Unloaded::TimedOut) => (
+                format!("{name} · {id}: no answer yet — the unload is still running"),
+                NoticeKind::Pending,
+            ),
+            Err(e) => (format!("{name} · unloading {id} failed: {e}"), NoticeKind::Failed),
+        };
+        self.notice = Some(Notice::now(text, kind));
+    }
+
+    /// Drop the notice once it has had its time on screen. Never cleared by a keypress — a message
+    /// must not vanish while it is being read.
+    pub fn expire_notice(&mut self) {
+        if let Some(n) = &self.notice
+            && n.at.elapsed() >= n.kind.ttl()
+        {
+            self.notice = None;
+        }
     }
 }
 
@@ -400,6 +539,7 @@ fn delta_sum(
 mod tests {
     use super::*;
     use crate::scrape::ModelScrape;
+    use crate::unload::UnloadOutcome;
     use std::time::Duration;
 
     fn sample(predicted: f64, predicted_secs: f64) -> Sample {
@@ -718,5 +858,119 @@ mod tests {
             }],
         });
         assert!(app.servers.iter().all(|s| s.models.is_empty()));
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Unload
+    // ------------------------------------------------------------------------------------------
+
+    fn snapshot(index: usize, ids: &[&str]) -> ServerSnapshot {
+        ServerSnapshot {
+            index,
+            health: Ok(()),
+            total_models: 9,
+            models: ids
+                .iter()
+                .map(|id| ModelScrape {
+                    id: (*id).to_string(),
+                    at: Instant::now(),
+                    meta: None,
+                    sample: None,
+                    slots: Some(Vec::new()),
+                    props: None,
+                    error: None,
+                    stalled: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn unload_targets_flatten_every_dispatcher_in_body_order() {
+        let mut app = App::new(&Config::default());
+        app.apply(snapshot(0, &["a", "b"]));
+        app.apply(snapshot(1, &["c"]));
+
+        let got: Vec<(usize, &str)> = app
+            .unload_targets()
+            .iter()
+            .map(|t| (t.server, t.model.id.as_str()))
+            .collect();
+        // The `server` a row carries has to be the index the scrapers and the unloader key on —
+        // it is what routes the POST at the right dispatcher.
+        assert_eq!(got, vec![(0, "a"), (0, "b"), (1, "c")]);
+    }
+
+    #[test]
+    fn an_unload_result_becomes_a_notice_and_ages_out() {
+        let mut app = App::new(&Config::default());
+        app.apply_unload(&UnloadOutcome {
+            server: 0,
+            id: "a".to_string(),
+            result: Ok(Unloaded::Done),
+        });
+        let notice = app.notice.clone().expect("a finished unload says so");
+        assert_eq!(notice.kind, NoticeKind::Done);
+        assert!(notice.text.contains("unloaded a"));
+
+        // Still on screen a second later, gone once it has had its time.
+        app.notice.as_mut().unwrap().at = Instant::now() - Duration::from_secs(1);
+        app.expire_notice();
+        assert!(app.notice.is_some());
+        app.notice.as_mut().unwrap().at = Instant::now() - Duration::from_secs(60);
+        app.expire_notice();
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn a_failure_outlives_a_glance_away() {
+        let mut app = App::new(&Config::default());
+        app.apply_unload(&UnloadOutcome {
+            server: 0,
+            id: "a".to_string(),
+            result: Err("connection refused".to_string()),
+        });
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Failed);
+        // An error is the one thing worth reading twice, so it must still be there long after a
+        // `Done` would have cleared.
+        app.notice.as_mut().unwrap().at = Instant::now() - Duration::from_secs(10);
+        app.expire_notice();
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn an_already_unloaded_id_reads_as_done_not_as_a_failure() {
+        // Racing another client to the same unload leaves the user exactly where they wanted.
+        let mut app = App::new(&Config::default());
+        app.apply_unload(&UnloadOutcome {
+            server: 0,
+            id: "a".to_string(),
+            result: Ok(Unloaded::NotLoaded),
+        });
+        let notice = app.notice.as_ref().unwrap();
+        assert_eq!(notice.kind, NoticeKind::Done);
+        assert!(notice.text.contains("already unloaded"));
+    }
+
+    #[test]
+    fn a_timed_out_unload_is_still_running_not_failed() {
+        // The router serialises the unload behind the request in flight; a silent deadline is not
+        // a rejection, and reporting one would be a lie the next tick corrects.
+        let mut app = App::new(&Config::default());
+        app.apply_unload(&UnloadOutcome {
+            server: 0,
+            id: "a".to_string(),
+            result: Ok(Unloaded::TimedOut),
+        });
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Pending);
+    }
+
+    #[test]
+    fn a_queued_unload_carries_the_dispatcher_index() {
+        let mut app = App::new(&Config::default());
+        app.queue_unload(1, "a".to_string());
+        assert_eq!(app.outbox.len(), 1);
+        assert_eq!(app.outbox[0].server, 1);
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Pending);
     }
 }

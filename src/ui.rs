@@ -14,7 +14,7 @@ use ratatui::widgets::{
     Block, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::app::{App, Health, ModelState, ServerState};
+use crate::app::{App, Health, ModelState, NoticeKind, Overlay, ServerState};
 use crate::models::Slot;
 use crate::theme;
 
@@ -26,8 +26,11 @@ const GAP: char = '╌';
 const FILLED: char = '█';
 const TROUGH: char = '░';
 const BUSY_SLOT: char = '▓';
-/// Header mark for a dispatcher that didn't answer in time — it is busy loading.
+/// Header mark for a dispatcher that didn't answer in time — it is busy loading. Doubles as the
+/// notice glyph for an unload still in flight: both mean "waiting on the dispatcher".
 const STALLED: char = '⋯';
+const NOTICE_OK: char = '✓';
+const NOTICE_FAIL: char = '✗';
 
 const INDENT: &str = "  ";
 /// `"  " + "prefill "` — the widest row label.
@@ -44,7 +47,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         // Keep content off the border; the right-aligned columns otherwise sit flush against it.
         .padding(Padding::horizontal(1))
         .title_top(Line::from(" llama-dashboard ").style(theme::title()))
-        .title_bottom(Line::from(" q quit · jk scroll · p pause · r refresh · ? help ").style(theme::dim()));
+        .title_bottom(
+            Line::from(" q quit · jk scroll · p pause · r refresh · u unload · ? help ")
+                .style(theme::dim()),
+        );
     if let Some(build) = app.build_info() {
         block = block.title_top(Line::from(format!(" {build} ")).right_aligned().style(theme::dim()));
     }
@@ -62,6 +68,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     frame.render_widget(Paragraph::new(chip_lines(app, chips.width)), chips);
 
+    app.expire_notice();
     let lines = body_lines(app, content.width);
     app.content_height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     app.viewport_height = content.height;
@@ -78,8 +85,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         );
     }
 
-    if app.show_help {
-        render_help(frame, area);
+    match &app.overlay {
+        Overlay::None => {}
+        Overlay::Help => render_help(frame, area),
+        Overlay::Picker { cursor } => render_picker(frame, area, app, *cursor),
     }
 }
 
@@ -111,6 +120,22 @@ fn chip_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         spans.push(Span::styled(
             "PAUSED",
             Style::default().fg(theme::BG).bg(theme::YELLOW),
+        ));
+    }
+    if let Some(notice) = &app.notice {
+        // The chips row is the only line already reserved for transient global state, so a notice
+        // costs no body rows and cannot reflow the traces underneath it.
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let room = (width as usize).saturating_sub(used + 5);
+        let (glyph, color) = match notice.kind {
+            NoticeKind::Pending => (STALLED, theme::YELLOW),
+            NoticeKind::Done => (NOTICE_OK, theme::GREEN),
+            NoticeKind::Failed => (NOTICE_FAIL, theme::RED),
+        };
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            format!("{glyph} {}", elide_middle(&notice.text, room)),
+            Style::default().fg(color),
         ));
     }
     vec![Line::from(spans), rule(width)]
@@ -474,6 +499,7 @@ const HELP: &[(&str, &str)] = &[
     ("g / G", "top / bottom"),
     ("p", "pause polling"),
     ("r", "refresh now"),
+    ("u", "unload a model"),
     ("q, Esc", "quit"),
 ];
 
@@ -492,12 +518,16 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Span::styled(format!(" {STALLED}  "), Style::default().fg(theme::YELLOW)),
         Span::styled("scrape timed out — the dispatcher is busy loading", theme::dim()),
     ]));
+    lines.push(Line::from(vec![
+        Span::styled(" u  ", Style::default().fg(theme::ORANGE)),
+        Span::styled("the only write path — polling itself stays GET-only", theme::dim()),
+    ]));
     lines.push(Line::from(Span::styled(
-        " read-only: this dashboard never loads or unloads a model",
+        "    and carries autoload=false, so it can never load a model",
         theme::dim(),
     )));
 
-    let w = 62;
+    let w = 66;
     let h = u16::try_from(lines.len()).unwrap_or(10) + 2;
     let popup = centered(area, w, h);
     let block = Block::bordered()
@@ -506,6 +536,104 @@ fn render_help(frame: &mut Frame, area: Rect) {
         .style(theme::base());
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unload overlays
+// ---------------------------------------------------------------------------------------------
+
+/// The picker: every loaded model on every dispatcher, in body order.
+///
+/// The list is read fresh from `app` on each frame rather than captured when the overlay opened,
+/// so a model that goes away under the cursor disappears from the list instead of being offered.
+///
+/// Picking a row unloads it outright — there is no confirm step, so the busy-slot count has to be
+/// on the row itself, and in red, to be read before the choice rather than after it.
+fn render_picker(frame: &mut Frame, area: Rect, app: &App, cursor: usize) {
+    let targets = app.unload_targets();
+    if targets.is_empty() {
+        return;
+    }
+    let cursor = cursor.min(targets.len() - 1);
+
+    // Border (2) + a blank row + the key legend. Whatever is left is the list, and it has to hold
+    // at least the cursor — a picker that scrolls the selection out of sight is worse than a short
+    // one.
+    let rows = usize::from(area.height.saturating_sub(4)).clamp(1, targets.len());
+    let first = cursor.saturating_sub(rows - 1).min(targets.len() - rows);
+
+    let body: Vec<Row> = targets[first..first + rows]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let n = first + i;
+            let busy = t.model.busy_slots();
+            Row {
+                left: format!("{}  {} · {}", n + 1, t.server_name, t.model.id),
+                // What the unload costs, spelled out on the row that would cause it.
+                right: if busy > 0 { format!("busy {busy}") } else { "idle".to_string() },
+                busy: busy > 0,
+                selected: n == cursor,
+            }
+        })
+        .collect();
+
+    let legend = if targets.len() > rows {
+        format!(" jk select · Enter unload · Esc cancel      {}/{} ", cursor + 1, targets.len())
+    } else {
+        " jk select · Enter unload · Esc cancel ".to_string()
+    };
+    struct Row {
+        left: String,
+        right: String,
+        busy: bool,
+        selected: bool,
+    }
+    let widest = body
+        .iter()
+        .map(|r| r.left.chars().count() + 3 + r.right.chars().count())
+        .chain(std::iter::once(legend.chars().count()))
+        .max()
+        .unwrap_or(40);
+    let w = u16::try_from(widest + 4).unwrap_or(u16::MAX).min(area.width);
+    let inner = usize::from(w).saturating_sub(2);
+
+    let mut lines: Vec<Line<'static>> = body
+        .into_iter()
+        .map(|row| {
+            let left = elide_middle(&row.left, inner.saturating_sub(row.right.chars().count() + 4));
+            let pad = inner.saturating_sub(left.chars().count() + row.right.chars().count() + 2);
+            // The selection is an inverse bar, so it owns both spans; only an unselected row can
+            // afford to colour the busy marker on its own.
+            let (left_style, right_style) = if row.selected {
+                let bar = Style::default().fg(theme::BG).bg(theme::ORANGE);
+                (bar, bar)
+            } else if row.busy {
+                (theme::value(), Style::default().fg(theme::RED))
+            } else {
+                (theme::value(), theme::dim())
+            };
+            Line::from(vec![
+                Span::styled(format!(" {left}{}", " ".repeat(pad)), left_style),
+                Span::styled(format!("{} ", row.right), right_style),
+            ])
+        })
+        .collect();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(legend, theme::dim())));
+
+    let h = u16::try_from(lines.len()).unwrap_or(u16::MAX).saturating_add(2);
+    popup(frame, centered(area, w, h), " unload ", lines);
+}
+
+/// The shared overlay frame: clear what is underneath, then draw a titled box.
+fn popup(frame: &mut Frame, at: Rect, title: &'static str, lines: Vec<Line<'static>>) {
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme::ORANGE))
+        .title_top(Line::from(title).style(theme::title()))
+        .style(theme::base());
+    frame.render_widget(Clear, at);
+    frame.render_widget(Paragraph::new(lines).block(block), at);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -561,6 +689,8 @@ fn elide_middle(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Unloaded;
+    use crate::unload::UnloadOutcome;
 
     fn text(spans: &[Span<'_>]) -> String {
         spans.iter().map(|s| s.content.as_ref()).collect()
@@ -798,21 +928,105 @@ mod tests {
         for (w, h) in [(1, 1), (2, 2), (3, 40), (20, 3), (200, 4), (300, 80)] {
             let _ = draw(&mut app, w, h);
         }
-        app.show_help = true;
-        for (w, h) in [(1, 1), (10, 5), (78, 20), (300, 80)] {
-            let _ = draw(&mut app, w, h);
+        for overlay in [
+            Overlay::Help,
+            // A cursor past the end of the list: the clamp is what stops this indexing into thin
+            // air on a terminal too short to show the row it names.
+            Overlay::Picker { cursor: 99 },
+        ] {
+            app.overlay = overlay;
+            for (w, h) in [(1, 1), (10, 5), (78, 20), (300, 80)] {
+                let _ = draw(&mut app, w, h);
+            }
         }
     }
 
     #[test]
-    fn help_overlay_lists_the_keys_and_the_read_only_promise() {
+    fn help_overlay_lists_the_keys_and_scopes_the_write_path() {
         let mut app = populated_app();
-        app.show_help = true;
+        app.overlay = Overlay::Help;
         let out = draw(&mut app, 78, 20);
         println!("\n{out}\n");
         assert!(out.contains("keys"));
         assert!(out.contains("pause polling"));
-        assert!(out.contains("never loads or unloads"));
+        // The promise narrowed rather than disappeared: `u` is the one write, and polling still
+        // cannot load a model. All three halves have to stay on screen.
+        assert!(out.contains("unload"), "the one write path is named");
+        assert!(out.contains("autoload=false"), "the read path's guard is still stated");
+        assert!(out.contains("never load"), "polling still cannot load a model");
+    }
+
+    /// `populated_app` leaves the second dispatcher empty; the picker needs two rows to have a
+    /// cursor worth moving.
+    fn two_loaded() -> App {
+        let mut app = populated_app();
+        app.apply(ServerSnapshot {
+            index: 1,
+            health: Ok(()),
+            total_models: 22,
+            models: vec![ModelScrape {
+                id: "LFM2.5-2.6B-Q8_0".to_string(),
+                at: Instant::now(),
+                meta: None,
+                sample: None,
+                slots: Some(Vec::new()),
+                props: None,
+                error: None,
+                stalled: false,
+            }],
+        });
+        app
+    }
+
+    #[test]
+    fn the_picker_lists_every_loaded_model_with_a_busy_marker() {
+        let mut app = two_loaded();
+        app.overlay = Overlay::Picker { cursor: 0 };
+        let out = draw(&mut app, 84, 20);
+        println!("\n{out}\n");
+        assert!(out.contains("unload"));
+        // Both dispatchers are represented, named, and numbered for the digit shortcuts.
+        assert!(out.contains("1  rocm"));
+        assert!(out.contains("2  vulkan"));
+        assert!(out.contains("LFM2.5-2.6B-Q8_0"));
+        // The fixture's first model has one slot mid-request and the second has none. With no
+        // confirm step behind Enter, this marker is the only warning there is.
+        assert!(out.contains("busy 1"));
+        assert!(out.contains("idle"));
+        assert!(out.contains("Esc cancel"));
+    }
+
+    #[test]
+    fn the_notice_rides_the_chips_row_without_costing_a_body_row() {
+        let mut app = populated_app();
+        // Wide enough that the message is not elided; the elide path has its own test below.
+        let before = draw(&mut app, 140, 20).lines().filter(|l| !l.trim().is_empty()).count();
+
+        app.apply_unload(&UnloadOutcome {
+            server: 0,
+            id: "qwen3.6-35B-A3B-UD-Q8_K_XL".to_string(),
+            result: Ok(Unloaded::Done),
+        });
+        let out = draw(&mut app, 140, 20);
+        println!("\n{out}\n");
+        assert!(out.contains("unloaded qwen3.6"));
+        // Same principle as the stalled header mark: a transient message must not reflow the
+        // traces underneath it.
+        assert_eq!(out.lines().filter(|l| !l.trim().is_empty()).count(), before);
+    }
+
+    #[test]
+    fn a_long_unload_error_is_elided_not_wrapped() {
+        let mut app = populated_app();
+        app.apply_unload(&UnloadOutcome {
+            server: 0,
+            id: "m".to_string(),
+            result: Err("x".repeat(300)),
+        });
+        let out = draw(&mut app, 78, 20);
+        println!("\n{out}\n");
+        // The chips region is a fixed two rows; an unelided error would push the rule off it.
+        assert!(out.lines().nth(2).is_some_and(|l| l.contains('─')), "{out}");
     }
 
     #[test]

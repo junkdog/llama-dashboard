@@ -5,8 +5,9 @@
 //! router-level aggregate `/metrics` (ggml-org/llama.cpp#19197), so one scrape is fanned out per
 //! loaded model id.
 //!
-//! Strictly read-only: every request is a GET carrying `autoload=false`, so polling can never
+//! Polling is strictly read-only: every scrape is a GET carrying `autoload=false`, so it can never
 //! load a model — and therefore never evict the resident one on a `--models-max 1` dispatcher.
+//! `u` is the one deliberate write, and it only ever unloads.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,10 +27,12 @@ mod scrape;
 mod theme;
 mod trace;
 mod ui;
+mod unload;
 
 use app::App;
 use config::{Config, DEFAULT_CONFIG};
 use scrape::Control;
+use unload::Unloader;
 
 /// UI poll granularity. Independent of the scrape cadence: keystrokes stay responsive even with a
 /// slow `poll_interval_ms`.
@@ -70,6 +73,11 @@ fn run() -> Result<()> {
     // if they all exit.
     drop(tx);
 
+    // The write path. Its own channel rather than a `ServerSnapshot` field: an unload runs on a
+    // detached thread at human pace, and routing it through `scrape` would couple two independent
+    // cadences.
+    let (unloader, unloaded) = Unloader::new(&cfg);
+
     let mut app = App::new(&cfg);
     let res = ratatui::run(|terminal| -> Result<()> {
         while !app.should_quit {
@@ -79,11 +87,19 @@ fn run() -> Result<()> {
             while let Ok(snapshot) = rx.try_recv() {
                 app.apply(snapshot);
             }
+            while let Ok(done) = unloaded.try_recv() {
+                app.apply_unload(&done);
+            }
 
             if term_event::poll(TICK)?
                 && let Some(key) = term_event::read()?.as_key_press_event()
             {
                 event::handle(&mut app, &control, key);
+                // `event` never touches the network — it queues, and the POST is issued here.
+                // That is what lets the key path be unit-tested with nothing listening.
+                for req in app.outbox.drain(..) {
+                    unloader.spawn(&control, req);
+                }
             }
         }
         Ok(())
@@ -134,8 +150,9 @@ fn print_usage() {
          Config is read from $LLAMA_DASHBOARD_CONFIG, else $XDG_CONFIG_HOME/llama-dashboard.toml,\n\
          else ~/.config/llama-dashboard.toml. With no file at all it polls 127.0.0.1:11435 and\n\
          :11437.\n\n\
-         The dashboard is read-only: it never loads or unloads a model.\n\n\
-         KEYS: jk/↓↑ scroll · f/b page · g/G top/bottom · p pause · r refresh · ? help · q quit"
+         Polling is read-only and can never load a model; `u` picks one to unload.\n\n\
+         KEYS: jk/↓↑ scroll · f/b page · g/G top/bottom · p pause · r refresh\n      \
+         u unload · ? help · q quit"
     );
 }
 

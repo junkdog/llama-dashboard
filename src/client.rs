@@ -1,10 +1,16 @@
 //! Blocking HTTP client for one llama-server dispatcher.
 //!
-//! Every per-model request goes through [`ServerClient::get_model`], which is the single place
+//! Every per-model *read* goes through [`ServerClient::get_model`], which is the single place
 //! `autoload=false` is attached. That matters more than it looks: a bare
 //! `GET /metrics?model=<unloaded-id>` *loads* that model — a multi-second stall, gigabytes into
 //! GTT, and on a `--models-max 1` dispatcher it evicts whatever was serving. There is
 //! deliberately no way to build a per-model request that omits the flag.
+//!
+//! [`ServerClient::unload`] is the one method that writes, and the asymmetry is the point: the
+//! flag guards against *loading* a model by accident, and unloading can only ever free memory.
+//! There is no `load`, and there should not be.
+
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::{Client, Response};
@@ -27,6 +33,30 @@ pub enum Scraped<T> {
     TimedOut,
 }
 
+/// Outcome of an unload. Mirrors [`Scraped`] on purpose: neither non-`Done` arm is a failure.
+#[derive(Debug)]
+pub enum Unloaded {
+    /// `{"success": true}`.
+    Done,
+    /// The router says the id isn't loaded. Someone got there first — that is the end state the
+    /// user asked for, so it is not an error.
+    NotLoaded,
+    /// No answer within [`UNLOAD_TIMEOUT`]. llama-server serialises the unload behind whatever the
+    /// model is doing, so this is "still going", not "rejected".
+    TimedOut,
+}
+
+/// `POST /models/unload` body. The one payload this crate serialises rather than parses.
+#[derive(serde::Serialize)]
+struct UnloadRequest<'a> {
+    model: &'a str,
+}
+
+/// An unload can wait out a whole in-flight generation, so it gets its own deadline rather than
+/// the scrape timeout — which is sized for one physical batch, not one request. Too short a
+/// deadline would manufacture "unload failed" for an unload that is in fact succeeding.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct ServerClient {
     base: String,
     http: Client,
@@ -35,7 +65,7 @@ pub struct ServerClient {
 impl ServerClient {
     pub fn new(cfg: &ServerConfig) -> Result<Self> {
         let http = Client::builder()
-            .timeout(std::time::Duration::from_millis(cfg.timeout_ms))
+            .timeout(Duration::from_millis(cfg.timeout_ms))
             .build()
             .context("building HTTP client")?;
         Ok(ServerClient { base: cfg.base().to_string(), http })
@@ -100,6 +130,35 @@ impl ServerClient {
         }
     }
 
+    /// Ask the router to evict one model. The only non-GET in this crate.
+    ///
+    /// `autoload=false` has nothing to say here; the asymmetry is the point, since unloading can
+    /// only ever free memory. What matters instead is that `id` is taken verbatim from the
+    /// inventory — this must never be reachable with an id the dashboard has not seen reporting
+    /// `status.value == "loaded"`.
+    pub fn unload(&self, id: &str) -> Result<Unloaded> {
+        let url = format!("{}/models/unload", self.base);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(UNLOAD_TIMEOUT)
+            .json(&UnloadRequest { model: id })
+            .send();
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(e) if e.is_timeout() => return Ok(Unloaded::TimedOut),
+            Err(e) => return Err(e).with_context(|| format!("POST {url} model={id}")),
+        };
+        // Reuses `body_or_skip` so the "decode the body before the status" rule and the
+        // not-loaded classifier live in exactly one place, read path and write path alike.
+        Ok(match Self::body_or_skip(&url, id, resp)? {
+            Scraped::Ok(_) => Unloaded::Done,
+            Scraped::NotLoaded => Unloaded::NotLoaded,
+            // `body_or_skip` never returns this; it only classifies a response that arrived.
+            Scraped::TimedOut => Unloaded::TimedOut,
+        })
+    }
+
     /// The one place a per-model URL is built. `query` percent-encodes the id, and
     /// `autoload=false` is not optional.
     fn get_model(&self, endpoint: &str, id: &str) -> Result<Scraped<String>> {
@@ -129,7 +188,7 @@ impl ServerClient {
         if status == StatusCode::BAD_REQUEST && is_not_loaded(&body) {
             return Ok(Scraped::NotLoaded);
         }
-        bail!("{url}?model={id} returned {status}: {}", body.trim());
+        bail!("{url} (model={id}) returned {status}: {}", body.trim());
     }
 }
 
@@ -152,11 +211,110 @@ mod tests {
     #[test]
     fn other_400s_are_real_errors() {
         // A genuinely unknown id, and a missing ?model=, are bugs in the monitor — surface them.
+        // `is_not_loaded` is shared by the read and the write path now: the unload failure
+        // envelope is undocumented upstream, so if a not-loaded unload ever answers with a
+        // different message it will surface as a (self-clearing) error rather than a no-op.
         assert!(!is_not_loaded(
             r#"{"error":{"code":400,"message":"model 'nope' not found"}}"#
         ));
         assert!(!is_not_loaded(
             r#"{"error":{"code":400,"message":"model name is missing from the request"}}"#
         ));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The write path. Every other test in this crate is network-free, but getting the unload wire
+    // format wrong evicts someone's model — so this one talks to a real socket.
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn the_unload_body_is_the_documented_envelope() {
+        // `llama-server-metrics-api.md` §4.6: {"model":"<id>"}. Ids can contain anything the
+        // dispatcher's ini allows, so the serialiser has to do the quoting.
+        let json = serde_json::to_string(&UnloadRequest { model: "a \"b\"/c" }).unwrap();
+        assert_eq!(json, r#"{"model":"a \"b\"/c"}"#);
+    }
+
+    /// A one-shot HTTP server: accepts exactly one connection, hands back what it was sent, and
+    /// replies with `status` + `body`. Bound to port 0, so it cannot collide with a real
+    /// dispatcher — and cannot hang, because it never accepts twice.
+    fn one_shot(status: &str, body: &'static str) -> (ServerClient, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binding loopback");
+        let port = listener.local_addr().unwrap().port();
+        let status = status.to_string();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepting one connection");
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap_or(0);
+                }
+                request.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).expect("reading the body");
+            request.push_str(&String::from_utf8_lossy(&payload));
+            let mut stream = reader.into_inner();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.flush();
+            request
+        });
+
+        let cfg = ServerConfig {
+            name: "test".to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            timeout_ms: 5_000,
+        };
+        (ServerClient::new(&cfg).expect("building the client"), handle)
+    }
+
+    #[test]
+    fn unload_posts_the_documented_request_and_reads_success() {
+        let (client, server) = one_shot("200 OK", r#"{"success": true}"#);
+        let outcome = client.unload("qwen3.5-2B").expect("unload");
+        assert!(matches!(outcome, Unloaded::Done));
+
+        let sent = server.join().expect("the server thread");
+        assert!(sent.starts_with("POST /models/unload HTTP/1.1"), "{sent}");
+        assert!(sent.to_ascii_lowercase().contains("content-type: application/json"), "{sent}");
+        assert!(sent.ends_with(r#"{"model":"qwen3.5-2B"}"#), "{sent}");
+        // The write path must not smuggle in the read path's query flag.
+        assert!(!sent.contains("autoload"), "{sent}");
+    }
+
+    #[test]
+    fn unload_of_an_unloaded_id_is_not_an_error() {
+        // Racing another client to the same unload leaves the user where they wanted to be.
+        let (client, server) = one_shot(
+            "400 Bad Request",
+            r#"{"error":{"code":400,"message":"model is not loaded"}}"#,
+        );
+        let outcome = client.unload("gone").expect("a 400 not-loaded is a success path");
+        assert!(matches!(outcome, Unloaded::NotLoaded));
+        server.join().expect("the server thread");
+    }
+
+    #[test]
+    fn a_real_unload_failure_surfaces() {
+        let (client, server) = one_shot("500 Internal Server Error", "boom");
+        let err = client.unload("m").expect_err("a 500 is a real failure");
+        assert!(format!("{err:#}").contains("500"), "{err:#}");
+        server.join().expect("the server thread");
     }
 }

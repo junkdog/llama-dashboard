@@ -2,7 +2,7 @@
 name = "llama-dashboard"
 version = "0.1.0"
 edition = "2024"
-description = "Read-only ratatui dashboard for llama-server throughput metrics across multiple dispatchers."
+description = "ratatui dashboard for llama-server throughput across multiple dispatchers; polls read-only, unloads only on request."
 
 [[bin]]
 name = "llama-dashboard"
