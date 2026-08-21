@@ -5,6 +5,11 @@ Reference for building a throughput TUI (or any scraper) against the two local
 sample below was probed live against build **`b10327-69bf64379`** on 2026-08-18;
 nothing here is inferred from upstream docs alone.
 
+**Re-probed against `b10548-a298422da` on 2026-08-21.** The topology, routing and
+autoload rules are unchanged; the `/metrics` payload is not. What moved is marked
+inline and collected in §4.2.1 — one new counter, two counters that changed meaning,
+and two gauges that stopped being lifetime averages.
+
 Upstream reference: `tools/server/README.md` in ggml-org/llama.cpp.
 Aggregated router-level metrics do not exist yet — see discussion
 [#19197](https://github.com/ggml-org/llama.cpp/discussions/19197). Until that lands,
@@ -143,24 +148,25 @@ emitted by this build:
 
 | Metric | Type | Semantics |
 |---|---|---|
-| `llamacpp:prompt_tokens_total` | counter | prompt (prefill) tokens processed, lifetime of the child |
+| `llamacpp:prompt_tokens_total` | counter | prompt tokens **prefilled**, lifetime of the child. Since `b10548` this excludes cache hits |
+| `llamacpp:prompt_tokens_cached_total` | counter | prompt tokens served from the prefix cache. **`b10548` and later only** — absent, not zero, before that |
 | `llamacpp:prompt_seconds_total` | counter | seconds spent in prefill |
 | `llamacpp:tokens_predicted_total` | counter | generated tokens |
 | `llamacpp:tokens_predicted_seconds_total` | counter | seconds spent decoding |
-| `llamacpp:n_decode_total` | counter | `llama_decode()` calls |
-| `llamacpp:n_tokens_max` | counter | largest observed `n_tokens` (high-water, not monotone-meaningful) |
+| `llamacpp:n_decode_total` | counter | `llama_decode()` calls, excluding speculative and multimodal decodes |
+| `llamacpp:n_tokens_max` | counter | largest sequence length (prompt + generation) ever held. A `std::max` high-water mark — it never decreases within one child, so a drop *is* a restart |
 | `llamacpp:spec_decode_num_draft_tokens_total` | counter | MTP tokens drafted |
 | `llamacpp:spec_decode_num_accepted_tokens_total` | counter | drafted tokens accepted by the target |
 | `llamacpp:spec_decode_num_drafts_total` | counter | verification steps |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="N"}` | counter | **labelled**; one series per draft slot |
-| `llamacpp:prompt_tokens_seconds` | gauge | *lifetime average* prefill tok/s |
-| `llamacpp:predicted_tokens_seconds` | gauge | *lifetime average* decode tok/s |
+| `llamacpp:prompt_tokens_seconds` | gauge | prefill tok/s — *lifetime average* through `b10327`, **window between two scrapes** from `b10548` |
+| `llamacpp:predicted_tokens_seconds` | gauge | decode tok/s — same change |
 | `llamacpp:requests_processing` | gauge | in-flight requests |
 | `llamacpp:requests_deferred` | gauge | queued (all slots busy) |
 | `llamacpp:n_busy_slots_per_decode` | gauge | mean busy slots per decode call |
 
-**The two `*_tokens_seconds` gauges are lifetime aggregates, not instantaneous rates.**
-Verified across two successive generations:
+**On `b10327` the two `*_tokens_seconds` gauges are lifetime aggregates, not instantaneous
+rates.** Verified across two successive generations:
 
 | after | `tokens_predicted_total` | `tokens_predicted_seconds_total` | ratio | `predicted_tokens_seconds` |
 |---|---|---|---|---|
@@ -170,6 +176,51 @@ Verified across two successive generations:
 They are exactly `total / seconds_total`. A TUI that plots these directly will show a
 flat, slowly-drifting line that never reacts to the current request. Compute live rates
 from counter deltas instead (§5).
+
+**On `b10548` they are no longer lifetime — and are worse, not better, for a monitor.**
+See §4.2.1. Keep using the deltas.
+
+#### 4.2.1 Build delta: `b10327` → `b10548`
+
+Three upstream PRs landed between the two builds. All of them touch this document.
+
+**[#26920](https://github.com/ggml-org/llama.cpp/pull/26920) — metrics refactor and
+correctness fixes.** Read from `tools/server/server-task.cpp` and
+`server-common.h`, confirmed against a live scrape:
+
+- New counter `llamacpp:prompt_tokens_cached_total`; `prompt_tokens_total` now counts
+  only tokens actually prefilled. The two are disjoint and sum to the whole prompt.
+  They do not commit at the same instant: the cached count lands whole when a request
+  starts processing, the processed count flushes batch by batch through prefill.
+- `prompt_tokens_total` / `prompt_seconds_total` are now tied to the *batch*, so they
+  advance during prefill rather than in one lump at the end of the request. The
+  `tokens_predicted_*` and `spec_decode_*` counters still commit on slot release.
+- The gauges now read from a bucket that `/metrics` **empties as it renders it** — the
+  handler posts its metrics task with `metrics_reset_bucket = true`, so each gauge
+  reports only what happened since the previous scrape *by anyone*. Two scrapers on one
+  model split the readings between them; scrape twice in a row and the second reads 0.
+  Observed exactly that: `prompt_tokens_total 6317` over `prompt_seconds_total 17.1167`
+  (= 369 tok/s lifetime) alongside `prompt_tokens_seconds 0`.
+- The rate now divides by decode *steps* and drops the first generated token, which is
+  free — it comes from the last prompt batch's logits.
+- Correctness fixes worth knowing if you compare old numbers to new: `t_prompt_processing`
+  used to be counted once per slot for a batch several slots shared, and metrics were
+  dropped entirely on slot fast-release, embedding and rerank paths.
+
+**[#27041](https://github.com/ggml-org/llama.cpp/pull/27041) +
+[#27133](https://github.com/ggml-org/llama.cpp/pull/27133) — `/metrics` and `/slots`
+during `llama_decode()`.** `llama_decode()` moved to a worker thread; while it runs the
+task loop still accepts metrics and slots tasks and declines everything else. This is
+aimed squarely at §8.11 below — the multi-second stalls that dictate `timeout_ms`. Not
+re-measured here.
+
+**[#27376](https://github.com/ggml-org/llama.cpp/pull/27376) — `/metrics` during sleep.**
+A sleeping model answers from cached metrics instead of blocking, relevant only if
+`--sleep-idle-seconds` is ever enabled.
+
+Unchanged: there is still no aggregated router-level `/metrics`
+([#19197](https://github.com/ggml-org/llama.cpp/discussions/19197) is open and
+unimplemented), and the API still exposes no GPU telemetry of any kind.
 
 Parser requirements:
 - Skip `#` lines (`HELP` / `TYPE`).
@@ -291,6 +342,18 @@ let live_tps = (dt > 1e-6).then(|| {
 ```
 
 Same shape for prefill with `prompt_tokens_total` / `prompt_seconds_total`.
+
+**Prompt cache reuse** (`b10548`+) — how much of the prompt never had to be prefilled:
+
+```rust
+let reuse = prompt_tokens_cached_total / (prompt_tokens_cached_total + prompt_tokens_total);
+// observed: 6602 / (6602 + 6317) = 51.1 %
+```
+
+Lifetime rather than per-tick: the two counters commit at slightly different moments
+(cached whole at request start, processed batch by batch), so a single tick mid-prefill
+reads high, while the running figure is exact and stays put between requests. Distinct
+from `/slots`' `n_prompt_tokens_cache / n_prompt_tokens`, which is one request's hit rate.
 
 **MTP acceptance rate** — the headline number for this setup, since every section in both
 inis runs `spec-type = draft-mtp`:
@@ -423,11 +486,14 @@ distinct, then pick them out by prefix match.
 2. **Poll only `status.value == "loaded"` ids.** 22 ids on 11437 × 3 endpoints × 1 Hz is
    pointless traffic even with autoload disabled.
 3. **Filter the synthetic `DEFAULT` entry** out of both inventories.
-4. `predicted_tokens_seconds` / `prompt_tokens_seconds` are lifetime averages — never plot
-   them as live rate.
+4. `predicted_tokens_seconds` / `prompt_tokens_seconds` are never a usable live rate: lifetime
+   averages through `b10327`, and from `b10548` a between-scrapes window that the scrape itself
+   empties, so a second scraper silently steals half your readings. Use the counter deltas.
 5. **Counters reset on model reload.** Guard `cur < prev`; drop the sample.
 6. `next_token` in `/slots` is an **array**.
-7. `spec_decode_*_per_pos_total` series are **absent until first draft**, not zero.
+7. `spec_decode_*_per_pos_total` series are **absent until first draft**, not zero. So is
+   `prompt_tokens_cached_total` on anything older than `b10548` — parse it as an optional, or a
+   build that measured no reuse will render as a build that saw no cache hits.
 8. `"model is not loaded"` (HTTP 400) is a normal skip signal, not an error to surface.
 9. No aggregated router-level `/metrics` — one scrape per model id, by design
    ([#19197](https://github.com/ggml-org/llama.cpp/discussions/19197)).

@@ -1,12 +1,19 @@
 //! Prometheus text parsing for `GET /metrics`, and the live rates derived from counter deltas.
 //!
-//! **The counters do not all update on the same schedule.** Verified live on build
-//! `b10327-69bf64379`: `n_decode_total` advances continuously during generation (~25/s), while
-//! `tokens_predicted_total`, `tokens_predicted_seconds_total`, `prompt_*` and every
-//! `spec_decode_*` counter are committed in one lump when a request *completes*. Ratios between
-//! two same-schedule counters (tok/s, MTP acceptance) are therefore exact over a single tick;
-//! a ratio that mixes schedules — tokens per decode call — is not, and is computed over a
-//! session baseline instead. See [`tokens_per_decode`].
+//! **The counters do not all update on the same schedule.** Verified live, most recently on
+//! build `b10548-a298422da`:
+//!
+//! - `n_decode_total`, `n_tokens_max` and `n_busy_slots_per_decode` advance once per
+//!   `llama_decode()` call, i.e. continuously during generation (~25/s).
+//! - `prompt_tokens_total` / `prompt_seconds_total` flush once per prompt *batch* (upstream
+//!   #26920 tied them to the batch); they move during prefill rather than at the end of it.
+//! - `prompt_tokens_cached_total` commits in full the moment a request starts processing.
+//! - `tokens_predicted_*` and every `spec_decode_*` counter are committed in one lump when the
+//!   slot is released, i.e. when the request *completes*.
+//!
+//! Ratios between two same-schedule counters (tok/s, MTP acceptance) are therefore exact over a
+//! single tick; a ratio that mixes schedules — tokens per decode call — is not, and is computed
+//! over a session baseline instead. See [`tokens_per_decode`].
 //!
 //! The payload is ~30 lines, so a hand-rolled parser is smaller and faster than a Prometheus
 //! text-format crate. The map is keyed on the **full `name{labels}` string** so the labelled
@@ -15,10 +22,12 @@
 use std::collections::HashMap;
 
 const PROMPT_TOKENS: &str = "llamacpp:prompt_tokens_total";
+const PROMPT_CACHED: &str = "llamacpp:prompt_tokens_cached_total";
 const PROMPT_SECONDS: &str = "llamacpp:prompt_seconds_total";
 const PREDICTED_TOKENS: &str = "llamacpp:tokens_predicted_total";
 const PREDICTED_SECONDS: &str = "llamacpp:tokens_predicted_seconds_total";
 const N_DECODE: &str = "llamacpp:n_decode_total";
+const N_TOKENS_MAX: &str = "llamacpp:n_tokens_max";
 const DRAFT_TOKENS: &str = "llamacpp:spec_decode_num_draft_tokens_total";
 const DRAFT_ACCEPTED: &str = "llamacpp:spec_decode_num_accepted_tokens_total";
 const DRAFTS: &str = "llamacpp:spec_decode_num_drafts_total";
@@ -32,20 +41,35 @@ const BUSY_SLOTS: &str = "llamacpp:n_busy_slots_per_decode";
 /// One scrape of one loaded model.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sample {
+    /// Prompt tokens the model actually prefilled. Since build `b10548` (upstream #26920) this
+    /// **excludes** tokens the prefix cache served — those are counted in [`Self::prompt_cached`]
+    /// instead, so the two are disjoint and sum to the whole prompt.
     pub prompt_tokens: f64,
+    /// Prompt tokens reused from the prefix cache. **`None` means the series is absent**, which a
+    /// build older than `b10548` reports for every model — not the same as "no reuse".
+    pub prompt_cached: Option<f64>,
     pub prompt_seconds: f64,
     pub predicted_tokens: f64,
     pub predicted_seconds: f64,
     pub n_decode: f64,
+    /// Largest sequence length (prompt + generation) the child has ever held. A `std::max`
+    /// high-water mark rather than a running total, so it climbs and then sits still — but it
+    /// can only *fall* when the child restarts, which is what makes it a reset signal.
+    pub n_tokens_max: f64,
     pub draft_tokens: f64,
     pub draft_accepted: f64,
     pub drafts: f64,
     /// Index == draft position. **Empty means the series is absent** (spec decoding hasn't run),
     /// which is not the same as all-zero.
     pub accepted_per_pos: Vec<f64>,
-    /// Lifetime averages straight off the gauges. Kept only so the UI can show them *labelled as
-    /// averages* — they are exactly `total / seconds_total` and never react to the current
-    /// request, so they must never be plotted as a live rate.
+    /// The throughput gauges, parsed but deliberately unused.
+    ///
+    /// Their meaning changed under us: through `b10327` they were lifetime averages, exactly
+    /// `total / seconds_total`, so plotting them drew a flat line that never reacted to the
+    /// current request. Since `b10548` (upstream #26920) they are averaged over the window
+    /// *between two scrapes* — and the `/metrics` handler empties the window as it renders it, so
+    /// two scrapers polling the same model steal each other's readings. The counter deltas below
+    /// are correct in both worlds and independent of who else is scraping; these stay unread.
     pub avg_prompt_tps: f64,
     pub avg_predicted_tps: f64,
     pub requests_processing: f64,
@@ -94,10 +118,13 @@ impl Sample {
         let g = |k: &str| raw.get(k).copied().unwrap_or(0.0);
         Sample {
             prompt_tokens: g(PROMPT_TOKENS),
+            // Deliberately not `g`: absent and zero mean different things here.
+            prompt_cached: raw.get(PROMPT_CACHED).copied(),
             prompt_seconds: g(PROMPT_SECONDS),
             predicted_tokens: g(PREDICTED_TOKENS),
             predicted_seconds: g(PREDICTED_SECONDS),
             n_decode: g(N_DECODE),
+            n_tokens_max: g(N_TOKENS_MAX),
             draft_tokens: g(DRAFT_TOKENS),
             draft_accepted: g(DRAFT_ACCEPTED),
             drafts: g(DRAFTS),
@@ -110,19 +137,35 @@ impl Sample {
         }
     }
 
-    /// The strictly-monotone counters, for reset detection. `n_tokens_max` is excluded: it is a
-    /// high-water mark rather than a running total.
-    fn counters(&self) -> [f64; 8] {
+    /// The monotone counters, for reset detection. `n_tokens_max` is included despite not being
+    /// a running total — a high-water mark never decreases either. A `prompt_cached` the build
+    /// doesn't emit reads as zero on both sides, which is inert.
+    fn counters(&self) -> [f64; 10] {
         [
             self.prompt_tokens,
+            self.prompt_cached.unwrap_or(0.0),
             self.prompt_seconds,
             self.predicted_tokens,
             self.predicted_seconds,
             self.n_decode,
+            self.n_tokens_max,
             self.draft_tokens,
             self.draft_accepted,
             self.drafts,
         ]
+    }
+
+    /// Share of the prompt tokens seen so far that the prefix cache served.
+    ///
+    /// Lifetime rather than per-tick, so it stays put between requests instead of blanking out
+    /// with the rates. The two counters commit at slightly different moments — the cached count
+    /// lands whole when a request starts processing, the processed count accumulates batch by
+    /// batch through prefill — so mid-prefill the figure reads high and settles as the prefill
+    /// completes. Over a session that skew is one request's worth. `None` when the build doesn't
+    /// emit the counter (anything before `b10548`), or when no prompt has been seen yet.
+    pub fn prompt_reuse(&self) -> Option<f64> {
+        let cached = self.prompt_cached?;
+        ratio(cached, cached + self.prompt_tokens)
     }
 
     /// True when any counter went backwards, i.e. the child process restarted.
@@ -311,6 +354,67 @@ llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 4385
         assert_eq!(s.avg_predicted_tps, 55.8019);
         // HELP/TYPE lines end in a word, not a number, and must not become metrics.
         assert_eq!(s.busy_slots_per_decode, 1.04694);
+    }
+
+    /// Captured live from :11435 on 2026-08-21, build `b10548-a298422da` — the first build here
+    /// to carry `prompt_tokens_cached_total` and to window the two throughput gauges. Comments
+    /// stripped for length; the parser is exercised against a commented body by [`LIVE`].
+    const LIVE_B10548: &str = "\
+llamacpp:prompt_tokens_total 6317
+llamacpp:prompt_tokens_cached_total 6602
+llamacpp:prompt_seconds_total 17.1167
+llamacpp:tokens_predicted_total 567
+llamacpp:tokens_predicted_seconds_total 36.2226
+llamacpp:n_decode_total 292
+llamacpp:n_tokens_max 6886
+llamacpp:spec_decode_num_draft_tokens_total 568
+llamacpp:spec_decode_num_accepted_tokens_total 285
+llamacpp:spec_decode_num_drafts_total 284
+llamacpp:prompt_tokens_seconds 0
+llamacpp:predicted_tokens_seconds 0
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:n_busy_slots_per_decode 1
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"} 178
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 107
+";
+
+    #[test]
+    fn prompt_reuse_is_the_cache_share_of_the_whole_prompt() {
+        let s = Sample::parse(LIVE_B10548);
+        assert_eq!(s.prompt_cached, Some(6602.0));
+        assert_eq!(s.n_tokens_max, 6886.0);
+        // `prompt_tokens_total` counts only what was actually prefilled, so the whole prompt is
+        // the sum of the two: 6602 / (6602 + 6317) = 51.1 %. Both gauges read 0 in this capture
+        // because the preceding scrape emptied their window — which is exactly why they are not
+        // the throughput source.
+        let reuse = s.prompt_reuse().unwrap();
+        assert!((reuse - 6602.0 / 12_919.0).abs() < 1e-9, "got {reuse}");
+        assert_eq!(s.avg_prompt_tps, 0.0);
+    }
+
+    #[test]
+    fn absent_cache_counter_reads_as_unknown_not_as_no_reuse() {
+        // Anything before b10548 never emits the series. Reporting 0 % reuse there would be a
+        // measurement the server never made.
+        let old = Sample::parse(LIVE);
+        assert_eq!(old.prompt_cached, None);
+        assert_eq!(old.prompt_reuse(), None);
+        // ... and a build that emits it with nothing cached yet does mean zero.
+        let fresh = Sample::parse(
+            "llamacpp:prompt_tokens_total 40\nllamacpp:prompt_tokens_cached_total 0\n",
+        );
+        assert_eq!(fresh.prompt_reuse(), Some(0.0));
+    }
+
+    #[test]
+    fn a_high_water_mark_that_drops_is_a_reset() {
+        // `n_tokens_max` is a running max, so the only way it falls is a fresh child process —
+        // which makes it a reset signal even though it is not a running total.
+        let prev = Sample::parse(LIVE_B10548);
+        let cur = Sample { n_tokens_max: 12.0, ..prev.clone() };
+        assert!(cur.is_reset_from(&prev));
+        assert_eq!(rates(&prev, &cur), None);
     }
 
     #[test]

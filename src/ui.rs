@@ -37,6 +37,8 @@ const INDENT: &str = "  ";
 const LABEL_W: usize = 10;
 /// `" 1234.5 tok/s"`.
 const RATE_W: usize = 13;
+/// `"  reuse 100%"` — the prompt-cache column on the prefill row.
+const REUSE_W: usize = 12;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -218,7 +220,10 @@ fn model_lines(
         return;
     }
 
-    let spark_w = w.saturating_sub(LABEL_W + RATE_W).clamp(4, 96);
+    // Both rate rows share one spark width, or the two traces stop being comparable — so the
+    // reuse column is reserved on both even though only prefill fills it.
+    let reserved = LABEL_W + RATE_W + model.prompt_reuse().map_or(0, |_| REUSE_W);
+    let spark_w = w.saturating_sub(reserved).clamp(4, 96);
     // Live figures come from `/slots` while a request is in flight; once it finishes, fall back
     // to the exact per-request rate the `/metrics` counters commit at completion.
     out.push(rate_line(
@@ -229,14 +234,21 @@ fn model_lines(
         theme::DECODE,
         spark_w,
     ));
-    out.push(rate_line(
+    let mut prefill = rate_line(
         "prefill",
         model.prefill_history(),
         model.live_prefill_tps.filter(|_| model.processing),
         model.held.prefill_tps,
         theme::PREFILL,
         spark_w,
-    ));
+    );
+    // Prompt reuse rides the prefill row because the prefix cache is precisely the prefill that
+    // didn't have to happen — a low rate here is the reason a high prompt count is cheap.
+    if let Some(reuse) = model.prompt_reuse() {
+        prefill.spans.push(Span::styled("  reuse ", theme::label()));
+        prefill.spans.push(Span::styled(format!("{:>3.0}%", reuse * 100.0), theme::value()));
+    }
+    out.push(prefill);
 
     out.push(spec_line(model));
     if model.slots_available() {
@@ -247,7 +259,7 @@ fn model_lines(
     }
 }
 
-/// `▏rocm · <id>  Q8_0  sleeping                    36.4 GiB · 256K ctx`
+/// `▏rocm · <id>  Q8_0  sleeping           36.4 GiB · peak 36K/256K ctx`
 fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'static> {
     // Activity marker: lit while the last interval actually decoded tokens.
     let activity = if model.is_idle() {
@@ -286,7 +298,12 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
         if !right.is_empty() {
             right.push_str(" · ");
         }
-        right.push_str(&format!("{} ctx", fmt_count(n_ctx)));
+        // The high-water mark says little alone; against the window it says how much of the
+        // context this model has ever actually needed.
+        match model.peak_tokens() {
+            Some(peak) => right.push_str(&format!("peak {}/{} ctx", fmt_count(peak), fmt_count(n_ctx))),
+            None => right.push_str(&format!("{} ctx", fmt_count(n_ctx))),
+        }
     }
     if !right.is_empty() {
         let pad = w.saturating_sub(used + right.chars().count()).max(1);
@@ -296,7 +313,7 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
     Line::from(spans)
 }
 
-/// `  decode  ▂▃▅▇▆▅▃▂   55.8 tok/s`
+/// `  decode  ▂▃▅▇▆▅▃▂   55.8 tok/s`, with `  reuse  41%` appended on the prefill row
 fn rate_line(
     label: &str,
     history: &VecDeque<Option<f64>>,
@@ -783,7 +800,9 @@ mod tests {
     fn loaded_sample(predicted: f64, secs: f64) -> Sample {
         Sample {
             prompt_tokens: 127_308.0,
+            prompt_cached: Some(88_000.0),
             prompt_seconds: 154.697,
+            n_tokens_max: 36_000.0,
             predicted_tokens: predicted,
             predicted_seconds: secs,
             n_decode: predicted / 2.6,
@@ -868,6 +887,28 @@ mod tests {
         assert!(out.contains("decode") && out.contains("prefill"));
         assert!(out.contains("(nothing loaded)"), "idle dispatcher is called out");
         assert!(out.contains("tok/dec"));
+        // Session prompt-cache reuse rides the prefill row: 88000 / (88000 + 127308).
+        assert!(out.contains("reuse  41%"), "prompt reuse on the prefill row");
+        // High-water context against the window, in the header.
+        assert!(out.contains("peak 35K/256K ctx"), "context high-water in the header");
+    }
+
+    #[test]
+    fn an_older_build_shows_the_window_without_a_reuse_column() {
+        // No `prompt_tokens_cached_total` before b10548. The column disappears rather than
+        // reading 0 %, and the sparkline reclaims its width.
+        let mut app = populated_app();
+        let with_reuse = draw(&mut app, 96, 30);
+        for model in &mut app.servers[0].models {
+            if let Some(cur) = model.cur.as_mut() {
+                cur.prompt_cached = None;
+                cur.n_tokens_max = 0.0;
+            }
+        }
+        let without = draw(&mut app, 96, 30);
+        assert!(with_reuse.contains("reuse") && !without.contains("reuse"));
+        // And an unserved model has no high-water yet, so the header falls back to the window.
+        assert!(without.contains("256K ctx") && !without.contains("peak"));
     }
 
     #[test]

@@ -485,6 +485,22 @@ impl ModelState {
             .filter(|s| !s.is_empty())
     }
 
+    /// Largest context the model has held since it loaded, in tokens — the `/metrics` high-water
+    /// mark, not a live reading. `None` until it has served a request.
+    pub fn peak_tokens(&self) -> Option<u64> {
+        self.cur
+            .as_ref()
+            .map(|s| s.n_tokens_max as u64)
+            .filter(|n| *n > 0)
+    }
+
+    /// Share of prompt tokens the prefix cache has served since the model loaded — see
+    /// [`crate::metrics::Sample::prompt_reuse`]. Distinct from the per-slot `cache` figure, which
+    /// is one request's hit rate.
+    pub fn prompt_reuse(&self) -> Option<f64> {
+        self.cur.as_ref()?.prompt_reuse()
+    }
+
     /// Trained context window, for the header. Independent of what any slot is currently using.
     pub fn context_size(&self) -> Option<u64> {
         self.meta.as_ref().map(|m| m.n_ctx).filter(|n| *n > 0)

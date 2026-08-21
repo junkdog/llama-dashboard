@@ -93,12 +93,17 @@ Per loaded model, on every configured dispatcher:
 
 - **decode / prefill tok/s** — measured live from `/slots` while a request is in flight, and from
   the exact `/metrics` counters once it completes. The `llamacpp:*_tokens_seconds` gauges are
-  lifetime averages and are deliberately never plotted.
+  deliberately never plotted — see finding 6.
+- **reuse** — share of all prompt tokens the prefix cache has served since the model loaded, on
+  the prefill row. Blank on a dispatcher older than `b10548`, which does not measure it; that is
+  not the same as 0 %. The per-slot `cache` figure below it is one request's hit rate.
 - **MTP acceptance**, overall and per draft position. A collapsing `pos1` is the signal that
   `spec-draft-n-max = 2` has stopped earning its keep.
 - **tok/dec** — tokens per `llama_decode()` call, the end-to-end speculative-decode multiplier
   (1.0 without speculation).
 - **slots / queue** — busy slots, deferred requests, mean busy slots per decode.
+- **peak** — the largest context the model has ever held, against its window (`peak 36K/256K ctx`
+  in the header). A high-water mark over the child's life, not a live reading.
 - **context fill / cache / progress** for the slot that is actually processing.
 
 Reading conventions:
@@ -111,7 +116,9 @@ Reading conventions:
 
 ## Findings that contradict the reference doc
 
-All verified live against build `b10327-69bf64379` and pinned by tests.
+Findings 1–5 were verified live against build `b10327-69bf64379` and are pinned by tests.
+Finding 6 is what changed underneath them when the dispatchers moved to `b10548-a298422da`; the
+code still handles both builds.
 
 **1. `created` is not a load time.** `llama-server-metrics-api.md` §4.1 describes it as "unix
 seconds; load time for loaded models". On this build every entry — loaded, unloaded, and the
@@ -185,6 +192,31 @@ fill as `(n_prompt_tokens + next_token[0].n_decoded) / n_ctx`. Live, `n_prompt_t
 climbs one-for-one with each generated token (16-token prompt → 20/133/260 at n_decoded
 4/117/244), so that formula double-counts generation. Worse, during prefill it adds the previous
 request's stale `n_decoded` on top: a slot 2048 tokens into prefill would report 3089.
+
+**6. The `/metrics` payload changed shape in `b10548-a298422da`** (upstream
+[#26920](https://github.com/ggml-org/llama.cpp/pull/26920)), and the reference doc's §4.2 is
+written against `b10327`. Verified live on 2026-08-21:
+
+- **New counter `llamacpp:prompt_tokens_cached_total`**, and `prompt_tokens_total` now counts only
+  the tokens actually prefilled. The two are disjoint and sum to the whole prompt, which is where
+  the `reuse` column comes from. On an older dispatcher the counter is *absent* — parsed as
+  `Option`, so the column disappears rather than claiming 0 % reuse.
+- **The two `*_tokens_seconds` gauges are no longer lifetime averages** — they now cover the window
+  between two scrapes, and the `/metrics` handler empties that window as it renders it. Scrape
+  twice in a row and the second read is 0; run a Prometheus alongside the dashboard and each gets
+  a fraction of the truth. Observed: `prompt_tokens_seconds 0` against 6317 tokens over 17.1 s of
+  prefill in the same payload. They were unusable as a live rate before and are unusable now, for
+  the opposite reason.
+- **The prompt counters now flush per batch** rather than at request completion, so finding 3's
+  "commit only at request completion" holds for the generation and speculation counters but no
+  longer for `prompt_*`. The `/slots` source is still what drives the traces.
+- Two fixes worth knowing when comparing numbers across the upgrade: prefill time used to be
+  counted once per slot for a batch several slots shared, and the first generated token — free,
+  from the last prompt batch's logits — used to inflate the decode rate.
+
+Also in this build, untested here: `/metrics` and `/slots` are served during `llama_decode()`
+([#27041](https://github.com/ggml-org/llama.cpp/pull/27041)), which should retire finding 4's
+stalls. The guards stay — they cost nothing and survive a rollback.
 
 ## Development
 
