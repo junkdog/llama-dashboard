@@ -141,6 +141,10 @@ pub struct ModelState {
     /// Previous scrape's per-slot counters, restricted to slots that were processing at the time.
     prev_slots: BTreeMap<u32, SlotCounters>,
     prev_slots_at: Option<Instant>,
+    /// Seconds of reads that saw the prefill counter standing still, waiting for the batch in
+    /// flight to land. The batch is rated over this plus the current interval, so it is credited
+    /// to the span it was actually computed over instead of to the read that happened to see it.
+    prefill_pending_secs: f64,
     /// True while any slot is mid-request, which is when the live rates mean anything.
     pub processing: bool,
 }
@@ -352,6 +356,7 @@ impl ModelState {
             live_prefill_tps: None,
             prev_slots: BTreeMap::new(),
             prev_slots_at: None,
+            prefill_pending_secs: 0.0,
             processing: false,
         }
     }
@@ -370,10 +375,11 @@ impl ModelState {
     /// *completes*, so a trace built from them is a single spike per request; `/slots` moves token
     /// by token, which is what "is this thing working right now" actually looks like.
     ///
-    /// A slot only contributes when it was processing at the previous scrape too. Otherwise the
-    /// first delta would be measured against residue from the slot's previous request — a slot
-    /// entering prefill still reports the last request's `n_decoded` (observed: 1041) until
-    /// generation starts.
+    /// An interval is only measured against slots that were processing at the previous scrape too:
+    /// a slot entering a request still reports the last one's `n_decoded` (observed: 1041) until
+    /// generation starts, so there is nothing to diff it against. That, and the mid-batch reads
+    /// that move no counter at all, are what [`measure`] decides — a series it cannot measure
+    /// holds its last value instead of publishing a zero it never observed.
     fn push_slots(&mut self, slots: Option<Vec<Slot>>, at: Instant, reset: bool) {
         let Some(slots) = slots else {
             // The endpoint gave us nothing this tick — almost always llama-server refusing to
@@ -387,17 +393,23 @@ impl ModelState {
             self.live_prefill_tps = None;
             return;
         };
-        let cur: BTreeMap<u32, SlotCounters> = slots
+        let counters = |s: &Slot| SlotCounters {
+            decoded: s.decoded().unwrap_or(0),
+            prefilled: s.prefilled().unwrap_or(0),
+        };
+        let cur: BTreeMap<u32, SlotCounters> =
+            slots.iter().filter(|s| s.is_processing).map(|s| (s.id, counters(s))).collect();
+        // Every slot this interval can be measured over, which is every slot that had a baseline
+        // at the previous read — including the ones that have finished since. A finished slot
+        // still carries the counters its request ended on (the same residue that makes a
+        // *starting* slot unmeasurable), so its closing tokens are measurable exactly once, here.
+        // Dropping them would shave the tail off every request; with four slots in flight a
+        // request completes every few ticks, and the sum reads low the whole time.
+        let spans: Vec<Span> = slots
             .iter()
-            .filter(|s| s.is_processing)
-            .map(|s| {
-                (
-                    s.id,
-                    SlotCounters {
-                        decoded: s.decoded().unwrap_or(0),
-                        prefilled: s.prefilled().unwrap_or(0),
-                    },
-                )
+            .filter_map(|s| {
+                let prev = *self.prev_slots.get(&s.id)?;
+                Some(Span { prev, cur: counters(s), busy: s.is_processing })
             })
             .collect();
         self.processing = !cur.is_empty();
@@ -407,17 +419,39 @@ impl ModelState {
         match since.filter(|p| at.duration_since(*p).as_secs_f64() > 1e-3) {
             Some(prev_at) => {
                 let dt = at.duration_since(prev_at).as_secs_f64();
-                let decoded = delta_sum(&self.prev_slots, &cur, |c| c.decoded as f64);
-                let prefilled = delta_sum(&self.prev_slots, &cur, |c| c.prefilled as f64);
-                self.live_decode_tps = Some(decoded / dt);
-                self.live_prefill_tps = Some(prefilled / dt);
+                // A series this interval couldn't measure keeps the reading it had: the row and
+                // its sparkline have to agree, and the trace repeats an uncovered bucket. Only
+                // the stall path blanks them, and only because the header marks that tick as one
+                // where nothing at all was read.
+                let (decoded, prefilled) = measure(&spans, self.processing);
+                if let Some(decoded) = decoded {
+                    self.live_decode_tps = Some(decoded / dt);
+                }
+                // Prefill is rated over the span since the counter last moved rather than since
+                // the last read. Holding the reading across a mid-batch read is only half of it:
+                // the read that finally sees the batch would still credit all 2048 tokens to its
+                // own second, reading several times the rate the batch actually ran at.
+                let span = self.prefill_pending_secs + dt;
+                let prefill_tps = prefilled.map(|prefilled| prefilled / span);
+                self.prefill_pending_secs = match (decoded, prefill_tps) {
+                    // Measured, or nothing before this read was comparable anyway: start over.
+                    (_, Some(_)) | (None, None) => 0.0,
+                    // Mid-batch: carry the wait into the span the batch will be rated over.
+                    (Some(_), None) => span,
+                };
+                if let Some(prefill_tps) = prefill_tps {
+                    self.live_prefill_tps = Some(prefill_tps);
+                }
                 // The tokens belong to the whole interval, not to the instant it was read at.
-                self.trace.add(prev_at, at, decoded, prefilled);
+                // Prefill goes in as its rate over this interval — the tokens themselves belong to
+                // buckets that have already closed, and a closed bucket can't be backfilled.
+                self.trace.add(prev_at, at, decoded, prefill_tps.map(|tps| tps * dt));
             }
             None => {
                 // First read of a run, or the model reloaded: nothing comparable to measure.
                 self.live_decode_tps = None;
                 self.live_prefill_tps = None;
+                self.prefill_pending_secs = 0.0;
             }
         }
         self.prev_slots = cur;
@@ -531,24 +565,62 @@ impl ModelState {
     }
 }
 
-/// Sum the per-slot advance since the previous scrape.
+/// One slot's counters at both ends of an interval, and whether it is still mid-request.
 ///
-/// Slots absent from `prev` weren't processing then, so their counters are residue rather than a
-/// baseline and contribute nothing. A counter that went *backwards* means the slot picked up a new
-/// request; that tick is skipped rather than counted from zero, which would attribute the whole
-/// new request to one interval.
-fn delta_sum(
-    prev: &BTreeMap<u32, SlotCounters>,
-    cur: &BTreeMap<u32, SlotCounters>,
-    field: impl Fn(&SlotCounters) -> f64,
-) -> f64 {
-    cur.iter()
-        .filter_map(|(id, c)| {
-            let p = field(prev.get(id)?);
-            let c = field(c);
-            (c >= p).then_some(c - p)
-        })
-        .sum()
+/// A slot only has a span once it has been processing at two consecutive reads: before that both
+/// its counters carry the previous request's values and there is nothing to diff against.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    prev: SlotCounters,
+    cur: SlotCounters,
+    busy: bool,
+}
+
+impl Span {
+    /// The slot's advance over the interval. A counter that went *backwards* means the slot picked
+    /// up a new request; that field contributes nothing rather than being counted from zero, which
+    /// would attribute a whole new request to one interval.
+    fn advance(&self, field: impl Fn(&SlotCounters) -> f64) -> f64 {
+        let (p, c) = (field(&self.prev), field(&self.cur));
+        if c >= p { c - p } else { 0.0 }
+    }
+}
+
+/// What the interval actually measured, per series: `None` where it could not measure that series
+/// at all, so the reading holds rather than reading as a zero it never observed.
+///
+/// The decision is per *slot*, not per interval. A dispatcher serving several slots at once has a
+/// request starting or ending most ticks, and one slot without a baseline says nothing about the
+/// three that have one — blanking the whole interval for it would freeze the aggregate on a busy
+/// dispatcher, which is exactly when it is worth reading.
+///
+/// Two things leave a series unmeasurable:
+///
+/// * **No slot with a baseline at all.** Every busy slot only just picked up its request, so both
+///   counters are still the previous one's residue — see [`Span`]. With nothing running at all
+///   there is no residue to mistake and zero is the honest reading.
+/// * **A read that landed inside a physical prefill batch.** `n_prompt_tokens_processed` advances
+///   a whole batch at a time (2048), and since `b10548` (upstream #27041) `/slots` is served
+///   *during* the batch instead of blocking until it ends — so two reads a second apart routinely
+///   land inside one batch and diff to zero, and the batch that follows spikes into a single
+///   interval. A slot whose decode counter didn't move either isn't generating, so that zero is
+///   an unfinished measurement rather than a measurement of nothing; holding until the counter
+///   steps attributes the batch to the whole span it was computed over. Once generation starts,
+///   the decode counter moves every tick and a flat prefill counter is the truth.
+fn measure(spans: &[Span], processing: bool) -> (Option<f64>, Option<f64>) {
+    if spans.is_empty() {
+        return if processing { (None, None) } else { (Some(0.0), Some(0.0)) };
+    }
+    let decoded: f64 = spans.iter().map(|s| s.advance(|c| c.decoded as f64)).sum();
+    // A slot that has left processing says nothing about prefill: its batches either finished
+    // earlier in the request, or belong to whatever it picked up next. Its decode advance is
+    // still real tokens, so only this series drops it.
+    let prefilled: f64 =
+        spans.iter().filter(|s| s.busy).map(|s| s.advance(|c| c.prefilled as f64)).sum();
+    let mid_batch = spans
+        .iter()
+        .any(|s| s.busy && s.cur.decoded <= s.prev.decoded && s.cur.prefilled <= s.prev.prefilled);
+    (Some(decoded), (prefilled > 0.0 || !mid_batch).then_some(prefilled))
 }
 
 #[cfg(test)]
@@ -673,6 +745,43 @@ mod tests {
     }
 
     #[test]
+    fn a_read_inside_a_prefill_batch_holds_rather_than_reading_zero() {
+        // Since b10548 /slots answers *during* a physical batch, so reads land inside one and see
+        // an unchanged n_prompt_tokens_processed. Nothing decoded either, so the batch is still
+        // being computed: publishing 0 tok/s would blink the readout off mid-prefill and notch the
+        // trace, and the batch that follows would spike into whichever second it landed in.
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 2048)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 4096)]);
+        assert_eq!(t.model().live_prefill_tps, Some(2048.0));
+
+        // Two seconds inside the next batch: no counter moved.
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 4096)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 4096)]);
+        let m = t.model();
+        assert_eq!(m.live_prefill_tps, Some(2048.0), "the last measured rate stands");
+        assert_eq!(m.prefill_history(), &vec![Some(2048.0); 3], "and the trace repeats it");
+        // Decode stays measurable throughout: nothing is being generated during prefill.
+        assert_eq!(m.live_decode_tps, Some(0.0));
+        assert_eq!(m.decode_history(), &vec![Some(0.0); 3]);
+
+        // The batch lands: 2048 tokens over the three seconds it was computed over, rather than
+        // spiked into the second it happened to be observed in.
+        t.tick(Some(flat.clone()), vec![busy(0, 0, 6144)]);
+        assert_eq!(t.model().live_prefill_tps, Some(2048.0 / 3.0));
+
+        // Once generation starts the decode counter moves every tick, so a flat prefill counter
+        // means prefill really is over and zero is the truth.
+        t.tick(Some(flat.clone()), vec![busy(0, 20, 6144)]);
+        t.tick(Some(flat), vec![busy(0, 45, 6144)]);
+        let m = t.model();
+        assert_eq!(m.live_decode_tps, Some(25.0));
+        assert_eq!(m.live_prefill_tps, Some(0.0));
+        assert_eq!(m.prefill_history().back(), Some(&Some(0.0)));
+    }
+
+    #[test]
     fn a_stalled_slots_read_keeps_the_baseline_it_will_need() {
         // llama-server answers /slots between physical batches, so a prefill over a long context
         // stalls the endpoint for seconds. Dropping the baseline on those ticks left the next
@@ -703,12 +812,16 @@ mod tests {
     #[test]
     fn a_slot_entering_a_request_does_not_count_its_residue() {
         // A slot beginning prefill still reports the previous request's n_decoded (observed live
-        // at 1041). Counting that as one second of generation would spike the trace.
+        // at 1041). Counting that as one second of generation would spike the trace, and calling
+        // it zero would punch a false lull into the trace at the start of every request — the
+        // interval simply has no baseline for that slot.
         let mut t = Ticker::new();
         let flat = sample(0.0, 0.0);
         t.tick(Some(flat.clone()), vec![idle(0, 1041)]);
         t.tick(Some(flat.clone()), vec![busy(0, 1041, 2048)]);
-        assert_eq!(t.model().live_decode_tps, Some(0.0), "residue must not be counted");
+        let m = t.model();
+        assert_eq!(m.live_decode_tps, None, "residue must not be counted");
+        assert_eq!(m.live_prefill_tps, None);
 
         // And when generation actually starts the counter restarts low; that tick is skipped
         // rather than being read as a negative rate.
@@ -742,6 +855,52 @@ mod tests {
         t.tick(Some(flat), vec![busy(0, 30, 16), busy(1, 20, 16)]);
         assert_eq!(t.model().live_decode_tps, Some(35.0), "20 + 15");
         assert_eq!(t.model().busy_slots(), 2);
+    }
+
+
+    #[test]
+    fn a_slot_joining_does_not_blank_the_slots_already_generating() {
+        // The newcomer has no baseline, but the slot beside it does. On a dispatcher running
+        // several slots a request starts most ticks, so treating one slot's missing baseline as
+        // the whole interval's would freeze the aggregate for as long as traffic keeps arriving.
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 10, 16), idle(1, 1041)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 40, 16), idle(1, 1041)]);
+        assert_eq!(t.model().live_decode_tps, Some(30.0));
+
+        // Slot 1 picks up a request while slot 0 keeps generating: slot 0 is measured, and slot
+        // 1 contributes neither its residual n_decoded nor its first prefill batch.
+        t.tick(Some(flat), vec![busy(0, 90, 16), busy(1, 1041, 2048)]);
+        let m = t.model();
+        assert_eq!(m.live_decode_tps, Some(50.0), "slot 0 is still measurable");
+        assert_eq!(m.live_prefill_tps, Some(0.0), "slot 1 has no prefill baseline yet");
+        assert_eq!(m.busy_slots(), 2);
+    }
+
+    #[test]
+    fn a_finishing_slot_still_contributes_its_closing_tokens() {
+        // A slot that completed since the last read carries the counters its request ended on, so
+        // the tokens it generated on the way out are measurable exactly once. Counting only the
+        // slots still processing would shave the tail off every request, and with several slots
+        // in flight a request completes every few ticks.
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 10, 16), busy(1, 10, 16)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 40, 16), busy(1, 40, 16)]);
+        assert_eq!(t.model().live_decode_tps, Some(60.0));
+
+        // Slot 1 finishes 20 tokens later; slot 0 keeps going at its own rate.
+        t.tick(Some(flat.clone()), vec![busy(0, 70, 16), idle(1, 60)]);
+        let m = t.model();
+        assert_eq!(m.live_decode_tps, Some(50.0), "30 from slot 0, 20 from slot 1");
+        // Its prefill residue is *not* folded in: a slot that has left processing says nothing
+        // about prefill, and an idle slot's `n_prompt_tokens_processed` is last-request noise.
+        assert_eq!(m.live_prefill_tps, Some(0.0));
+
+        // And exactly once: the next interval sees an idle slot with nothing left to give.
+        t.tick(Some(flat), vec![busy(0, 100, 16), idle(1, 60)]);
+        assert_eq!(t.model().live_decode_tps, Some(30.0));
     }
 
     #[test]

@@ -35,13 +35,18 @@ impl Grid {
 }
 
 /// Tokens accumulated into the bucket currently open.
+///
+/// The two series carry their own coverage flag because they are not always measurable together:
+/// a read can land inside a physical prefill batch, moving neither counter, and still be a
+/// perfectly good measurement of decode — see [`crate::app`].
 #[derive(Debug, Default, Clone, Copy)]
 struct Open {
     decode: f64,
     prefill: f64,
     /// Whether any measured interval overlapped this bucket. An uncovered bucket is a scrape we
     /// never got, not a quiet moment.
-    covered: bool,
+    decode_covered: bool,
+    prefill_covered: bool,
 }
 
 #[derive(Debug)]
@@ -78,7 +83,11 @@ impl Trace {
     /// `decoded`/`prefilled` are token counts for the whole of `from..to`; each bucket takes the
     /// share of them proportional to its overlap with that span. A read that covers eight seconds
     /// therefore fills four 2 s cells at the same height rather than one tall spike.
-    pub fn add(&mut self, from: Instant, to: Instant, decoded: f64, prefilled: f64) {
+    ///
+    /// `None` for a series means this interval measured nothing for it — not that it measured
+    /// zero. The buckets it covers stay uncovered for that series and repeat the last known value,
+    /// exactly as a scrape that never came back does.
+    pub fn add(&mut self, from: Instant, to: Instant, decoded: Option<f64>, prefilled: Option<f64>) {
         if to <= from {
             return;
         }
@@ -106,9 +115,14 @@ impl Trace {
             }
             let segment = to.min(end);
             let share = segment.duration_since(cursor).as_secs_f64() / span;
-            self.open.decode += decoded * share;
-            self.open.prefill += prefilled * share;
-            self.open.covered = true;
+            if let Some(decoded) = decoded {
+                self.open.decode += decoded * share;
+                self.open.decode_covered = true;
+            }
+            if let Some(prefilled) = prefilled {
+                self.open.prefill += prefilled * share;
+                self.open.prefill_covered = true;
+            }
             cursor = segment;
         }
 
@@ -129,10 +143,15 @@ impl Trace {
     fn close(&mut self) {
         let open = std::mem::take(&mut self.open);
         let secs = self.grid.width.as_secs_f64();
-        let (decode, prefill) = if open.covered {
-            (Some(open.decode / secs), Some(open.prefill / secs))
+        let decode = if open.decode_covered {
+            Some(open.decode / secs)
         } else {
-            (last(&self.decode), last(&self.prefill))
+            last(&self.decode)
+        };
+        let prefill = if open.prefill_covered {
+            Some(open.prefill / secs)
+        } else {
+            last(&self.prefill)
         };
         push_capped(&mut self.decode, decode, self.grid.cap);
         push_capped(&mut self.prefill, prefill, self.grid.cap);
@@ -171,9 +190,9 @@ mod tests {
         let (epoch, g) = grid();
         let (mut slow, mut fast) = (Trace::new(g), Trace::new(g));
 
-        slow.add(at(epoch, 0.0), at(epoch, 8.0), 800.0, 0.0);
+        slow.add(at(epoch, 0.0), at(epoch, 8.0), Some(800.0), Some(0.0));
         for i in 0..8 {
-            fast.add(at(epoch, i as f64), at(epoch, i as f64 + 1.0), 100.0, 0.0);
+            fast.add(at(epoch, i as f64), at(epoch, i as f64 + 1.0), Some(100.0), Some(0.0));
         }
 
         assert_eq!(slow.decode().len(), 4, "8 s of wall-clock is four 2 s cells");
@@ -187,7 +206,7 @@ mod tests {
     fn a_long_read_is_spread_not_spiked() {
         let (epoch, g) = grid();
         let mut t = Trace::new(g);
-        t.add(at(epoch, 0.0), at(epoch, 6.0), 600.0, 300.0);
+        t.add(at(epoch, 0.0), at(epoch, 6.0), Some(600.0), Some(300.0));
         assert_eq!(t.decode(), &vec![Some(100.0); 3]);
         assert_eq!(t.prefill(), &vec![Some(50.0); 3]);
     }
@@ -196,9 +215,9 @@ mod tests {
     fn a_partial_bucket_stays_open_until_it_ends() {
         let (epoch, g) = grid();
         let mut t = Trace::new(g);
-        t.add(at(epoch, 0.0), at(epoch, 1.0), 100.0, 0.0);
+        t.add(at(epoch, 0.0), at(epoch, 1.0), Some(100.0), Some(0.0));
         assert!(t.decode().is_empty(), "the bucket is only half elapsed");
-        t.add(at(epoch, 1.0), at(epoch, 2.0), 300.0, 0.0);
+        t.add(at(epoch, 1.0), at(epoch, 2.0), Some(300.0), Some(0.0));
         assert_eq!(t.decode(), &vec![Some(200.0)], "400 tokens over the 2 s bucket");
     }
 
@@ -206,10 +225,10 @@ mod tests {
     fn a_missing_scrape_repeats_the_last_known_value() {
         let (epoch, g) = grid();
         let mut t = Trace::new(g);
-        t.add(at(epoch, 0.0), at(epoch, 2.0), 200.0, 0.0);
+        t.add(at(epoch, 0.0), at(epoch, 2.0), Some(200.0), Some(0.0));
         // Nothing measured between 2 s and 8 s — the endpoint never answered. The next read
         // resumes at 8 s, leaving three buckets nobody covered.
-        t.add(at(epoch, 8.0), at(epoch, 10.0), 400.0, 0.0);
+        t.add(at(epoch, 8.0), at(epoch, 10.0), Some(400.0), Some(0.0));
         assert_eq!(
             t.decode(),
             &vec![Some(100.0), Some(100.0), Some(100.0), Some(100.0), Some(200.0)]
@@ -222,7 +241,7 @@ mod tests {
         let mut t = Trace::new(g);
         // First read lands at 6 s; there is no earlier value to carry into buckets 0..2, but the
         // trace must not invent one either.
-        t.add(at(epoch, 4.0), at(epoch, 6.0), 200.0, 0.0);
+        t.add(at(epoch, 4.0), at(epoch, 6.0), Some(200.0), Some(0.0));
         assert_eq!(t.decode(), &vec![Some(100.0)]);
     }
 
@@ -230,13 +249,13 @@ mod tests {
     fn the_window_is_capped_and_a_long_silence_does_not_walk_it() {
         let (epoch, g) = grid();
         let mut t = Trace::new(g);
-        t.add(at(epoch, 0.0), at(epoch, 2.0), 200.0, 0.0);
+        t.add(at(epoch, 0.0), at(epoch, 2.0), Some(200.0), Some(0.0));
         // An hour later. Repeating a value from an hour ago would be a lie, so the window resets.
-        t.add(at(epoch, 3600.0), at(epoch, 3602.0), 400.0, 0.0);
+        t.add(at(epoch, 3600.0), at(epoch, 3602.0), Some(400.0), Some(0.0));
         assert_eq!(t.decode(), &vec![Some(200.0)]);
         for i in 0..20 {
             let s = 3602.0 + f64::from(i) * 2.0;
-            t.add(at(epoch, s), at(epoch, s + 2.0), 0.0, 0.0);
+            t.add(at(epoch, s), at(epoch, s + 2.0), Some(0.0), Some(0.0));
         }
         assert_eq!(t.decode().len(), g.cap);
     }

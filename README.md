@@ -93,7 +93,11 @@ Per loaded model, on every configured dispatcher:
 
 - **decode / prefill tok/s** — measured live from `/slots` while a request is in flight, and from
   the exact `/metrics` counters once it completes. The `llamacpp:*_tokens_seconds` gauges are
-  deliberately never plotted — see finding 6.
+  deliberately never plotted — see finding 6. Prefill is rated over the span since its counter last
+  moved rather than since the last scrape: it advances one physical batch at a time, so reads land
+  inside a batch and see it standing still. Those reads hold the previous reading instead of
+  publishing the 0 tok/s they literally measured, and the batch that ends the wait is credited to
+  the whole span it ran over rather than to the second that happened to observe it.
 - **reuse** — share of all prompt tokens the prefix cache has served since the model loaded, on
   the prefill row. Blank on a dispatcher older than `b10548`, which does not measure it; that is
   not the same as 0 %. The per-slot `cache` figure below it is one request's hit rate.
@@ -153,7 +157,11 @@ Two traps in the live counters, both handled:
 
 - A slot entering a request still reports the **previous** request's `n_decoded` until generation
   starts (observed at 1041). A slot only contributes once it has been processing for two
-  consecutive scrapes, so residue is never counted as a burst.
+  consecutive scrapes, so residue is never counted as a burst. That baseline is judged per slot:
+  with several slots in flight a request starts most ticks, and one newcomer must not blank the
+  slots beside it that are measurable. A slot that *finished* during the interval still carries
+  the counters its request ended on, so its closing tokens are counted once — its prefill residue
+  is not, being last-request noise.
 - Ratios that *mix* the two schedules are meaningless per tick. Tokens-per-decode divides a whole
   request's tokens by the few decode calls that landed in the final tick — observed reporting
   **23.08** where the truth was **2.19**, and **0.00** mid-request. It is computed over a session
