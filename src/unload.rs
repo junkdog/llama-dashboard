@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crate::client::{ServerClient, Unloaded};
-use crate::config::{Config, ServerConfig};
+use crate::config::{Backend, Config, ServerConfig};
 use crate::scrape::Control;
 
 /// One request, produced by `event` when a picker row is chosen and drained by `main`.
@@ -56,6 +56,16 @@ impl Unloader {
         let Some(cfg) = self.targets.get(req.server).cloned() else {
             return;
         };
+        // `App::unload_targets` never offers a loom model; this is the second lock on the same
+        // door, so the write path stays llama-server-only even if the picker ever drifts.
+        if cfg.kind != Backend::Llama {
+            let _ = self.tx.send(UnloadOutcome {
+                server: req.server,
+                id: req.id,
+                result: Err("loom-serve models are read-only here".to_string()),
+            });
+            return;
+        }
         let tx = self.tx.clone();
         let control = Arc::clone(control);
         let spawned = thread::Builder::new()
@@ -98,5 +108,20 @@ mod tests {
             PendingUnload { server: 99, id: "ghost".to_string() },
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_loom_target_is_refused_without_dialling() {
+        // The default config's third server is loom-serve on loopback. Nothing may be sent to it:
+        // the outcome comes back synchronously, from this thread, as a refusal.
+        let cfg = Config::default();
+        let loom = cfg.servers.iter().position(|s| s.kind == Backend::Loom).unwrap();
+        let (unloader, rx) = Unloader::new(&cfg);
+        unloader.spawn(
+            &Arc::new(Control::default()),
+            PendingUnload { server: loom, id: "thinkingmachines/Inkling-2-Mini".to_string() },
+        );
+        let outcome = rx.try_recv().expect("refused synchronously, before any thread");
+        assert!(outcome.result.is_err());
     }
 }

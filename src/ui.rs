@@ -14,7 +14,7 @@ use ratatui::widgets::{
     Block, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::app::{App, Health, ModelState, NoticeKind, Overlay, ServerState};
+use crate::app::{App, Health, LoomState, ModelState, NoticeKind, Overlay, ServerState};
 use crate::models::Slot;
 use crate::theme;
 
@@ -250,6 +250,14 @@ fn model_lines(
     }
     out.push(prefill);
 
+    // Loom has no slots and no per-request completion figures; it has utilization, an admission
+    // queue and row states instead. Same two-row footprint, so panes still line up.
+    if let Some(loom) = &model.loom {
+        out.push(loom_work_line(model, loom));
+        out.push(loom_rows_line(loom));
+        return;
+    }
+
     out.push(spec_line(model));
     if model.slots_available() {
         out.push(slots_line(model));
@@ -413,6 +421,94 @@ fn slots_line(model: &ModelState) -> Line<'static> {
     }
     if model.is_speculative() {
         spans.push(Span::styled("   spec", Style::default().fg(theme::ORANGE)));
+    }
+    Line::from(spans)
+}
+
+/// `  busy  87%   draft 44.1%   ttft 0.42s`
+///
+/// `busy` is the share of wall-clock the model spent executing — loom's `model_duration` counter,
+/// and the one utilization figure llama-server has no equivalent of.
+fn loom_work_line(model: &ModelState, loom: &LoomState) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("{INDENT}busy "), theme::label())];
+    match loom.busy {
+        Some(b) => spans.push(Span::styled(
+            format!("{:>3.0}%", b * 100.0),
+            if model.processing { Style::default().fg(theme::AQUA) } else { theme::dim() },
+        )),
+        None => spans.push(Span::styled("    —", theme::dim())),
+    }
+
+    // Only on a deployment that has drafted. Loom emits the draft series at zero without a
+    // drafter, and a permanent `draft —` would read as speculation that never pays off.
+    if loom.cur.is_speculative() {
+        spans.push(Span::styled("   draft ", theme::label()));
+        match (model.rates.accept_rate, model.held.accept_rate) {
+            (Some(v), _) => spans.push(Span::styled(
+                format!("{:.1}%", v * 100.0),
+                Style::default().fg(theme::accept_color(v)),
+            )),
+            (None, Some(v)) => spans.push(Span::styled(format!("({:.1}%)", v * 100.0), theme::dim())),
+            (None, None) => spans.push(Span::styled("—", theme::dim())),
+        }
+    }
+
+    spans.push(Span::styled("   ttft ", theme::label()));
+    match loom.ttft {
+        Some(t) => spans.push(Span::styled(fmt_secs(t), theme::value())),
+        None => spans.push(Span::styled("—", theme::dim())),
+    }
+    Line::from(spans)
+}
+
+/// `  rows ▓░░░ 1/4  decode 1 · prefill 0   queue 0   kv 21K/32K`
+///
+/// Loom's rows are llama-server's slots under another name, so the line is laid out the same way.
+/// `kv` is the token pool, which between requests is mostly the prefix cache.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn loom_rows_line(loom: &LoomState) -> Line<'static> {
+    let s = &loom.cur;
+    let warn = |v: f64| if v > 0.0 { Style::default().fg(theme::YELLOW) } else { theme::value() };
+    let busy = (s.decode_rows + s.prefill_rows).max(0.0) as usize;
+    let total = s.session_capacity.max(0.0) as usize;
+
+    let mut spans = vec![Span::styled(format!("{INDENT}rows "), theme::label())];
+    if total > 0 {
+        spans.push(Span::styled(
+            BUSY_SLOT.to_string().repeat(busy.min(total)),
+            Style::default().fg(theme::AQUA),
+        ));
+        spans.push(Span::styled(
+            TROUGH.to_string().repeat(total.saturating_sub(busy)),
+            Style::default().fg(theme::BG3),
+        ));
+        spans.push(Span::styled(format!(" {busy}/{total}"), theme::value()));
+    } else {
+        spans.push(Span::styled(format!("{busy}"), theme::value()));
+    }
+    spans.extend([
+        Span::styled("  decode ", theme::dim()),
+        Span::styled(format!("{:.0}", s.decode_rows), Style::default().fg(theme::DECODE)),
+        Span::styled(" · prefill ", theme::dim()),
+        Span::styled(format!("{:.0}", s.prefill_rows), Style::default().fg(theme::PREFILL)),
+    ]);
+    // Rows the scheduler wants to run but can't — only worth a column when it is happening.
+    if s.backpressured_rows > 0.0 {
+        spans.push(Span::styled(" · backpressured ", theme::dim()));
+        spans.push(Span::styled(format!("{:.0}", s.backpressured_rows), warn(s.backpressured_rows)));
+    }
+    spans.push(Span::styled("   queue ", theme::label()));
+    spans.push(Span::styled(format!("{:.0}", s.queued), warn(s.queued)));
+    if s.pool_capacity > 0.0 {
+        spans.push(Span::styled("   kv ", theme::label()));
+        spans.push(Span::styled(
+            format!(
+                "{}/{}",
+                fmt_count(s.pool_resident.max(0.0) as u64),
+                fmt_count(s.pool_capacity as u64)
+            ),
+            theme::value(),
+        ));
     }
     Line::from(spans)
 }
@@ -674,6 +770,11 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// `0.42s`, or `850ms` below a second — TTFT spans both.
+fn fmt_secs(s: f64) -> String {
+    if s < 1.0 { format!("{:.0}ms", s * 1000.0) } else { format!("{s:.2}s") }
+}
+
 /// Token counts, abbreviated: 262144 -> `256K`.
 fn fmt_count(n: u64) -> String {
     match n {
@@ -850,6 +951,7 @@ mod tests {
                         endpoint_slots: true,
                         is_sleeping: false,
                     }),
+                    loom: None,
                     error: None,
                     stalled: false,
                 }],
@@ -891,6 +993,68 @@ mod tests {
         assert!(out.contains("reuse  41%"), "prompt reuse on the prefill row");
         // High-water context against the window, in the header.
         assert!(out.contains("peak 35K/256K ctx"), "context high-water in the header");
+    }
+
+    #[test]
+    fn renders_a_loom_model_with_its_own_rows() {
+        use crate::loom::LoomSample;
+        let mut app = populated_app();
+        let base = Instant::now();
+        for tick in 0u32..3 {
+            let t = f64::from(tick);
+            app.apply(ServerSnapshot {
+                index: 2,
+                health: Ok(()),
+                total_models: 1,
+                models: vec![ModelScrape {
+                    id: "thinkingmachines/Inkling-2-Mini".to_string(),
+                    at: base + Duration::from_secs(u64::from(tick) + 1),
+                    meta: Some(ModelMeta {
+                        n_ctx: 32_768,
+                        n_params: 0,
+                        size: 0,
+                        ftype: String::new(),
+                    }),
+                    sample: None,
+                    slots: None,
+                    props: None,
+                    loom: Some(LoomSample {
+                        incarnation: Some(1),
+                        decode_tokens: t * 32.0,
+                        prefill_tokens: 512.0,
+                        model_ns: t * 1e9,
+                        epochs: Some(t * 32.0),
+                        // Present at zero, as on the live non-speculative card.
+                        draft_proposed: Some(0.0),
+                        draft_accepted: Some(0.0),
+                        first_output_sum: 0.42 * t,
+                        first_output_count: t,
+                        active: 1.0,
+                        queued: 2.0,
+                        decode_rows: 1.0,
+                        session_capacity: 4.0,
+                        pool_resident: 22_080.0,
+                        pool_capacity: 32_768.0,
+                        ..LoomSample::default()
+                    }),
+                    error: None,
+                    stalled: false,
+                }],
+            });
+        }
+        let out = draw(&mut app, 96, 40);
+        println!("\n{out}\n");
+        assert!(out.contains("loom · thinkingmachines/Inkling-2-Mini"));
+        assert!(out.contains("32K ctx"), "context window from /v1/models");
+        assert!(out.contains("32.0 tok/s"), "decode from the live counters");
+        assert!(out.contains("busy 100%"));
+        assert!(out.contains("ttft 420ms"));
+        assert!(out.contains("rows ▓░░░ 1/4  decode 1 · prefill 0   queue 2   kv 21K/32K"));
+        // Series present but never moved: no drafter, so no draft column — and none of the
+        // llama-only rows.
+        assert!(!out.contains("draft"));
+        let loom_pane = out.split("Inkling").nth(1).unwrap();
+        assert!(!loom_pane.contains("MTP") && !loom_pane.contains("slots"));
     }
 
     #[test]
@@ -1012,6 +1176,7 @@ mod tests {
                 sample: None,
                 slots: Some(Vec::new()),
                 props: None,
+                loom: None,
                 error: None,
                 stalled: false,
             }],

@@ -1,10 +1,11 @@
 # llama-dashboard
 
-Live throughput dashboard for one or more `llama-server` dispatchers. Gruvbox-dark, ratatui.
+Live throughput dashboard for one or more `llama-server` dispatchers, and for AMD's `loom-serve`
+alongside them. Gruvbox-dark, ratatui.
 Polling is **strictly read-only** — every scrape is a `GET` carrying `autoload=false`, so it can
 never load a model, and therefore never evicts the resident one on a `--models-max 1` dispatcher.
-The one exception is `u`: pick a loaded model out of the list and it is unloaded. There is no way
-to *load* one, by design.
+The one exception is `u`: pick a loaded llama-server model out of the list and it is unloaded.
+There is no way to *load* one, by design, and loom models are never written to at all.
 
 ```
 ┌ llama-dashboard ─────────────────────────────────────────────── b10327-69bf64379 ┐
@@ -32,7 +33,8 @@ cargo build --release
 ./target/release/llama-dashboard
 ```
 
-With no config file at all it polls `127.0.0.1:11435` and `:11437`.
+With no config file at all it polls llama-server on `127.0.0.1:11435` and `:11437`, and
+loom-serve on `:11439`.
 
 ## Configuration
 
@@ -57,9 +59,16 @@ url  = "http://127.0.0.1:11435"
 name       = "vulkan"
 url        = "http://127.0.0.1:11437"
 timeout_ms = 20000          # optional, per-server; must outlast one prefill batch
+
+[[server]]
+name = "loom"
+url  = "http://127.0.0.1:11439"
+kind = "loom"               # default "llama"
 ```
 
-Defining any `[[server]]` replaces the built-in list wholesale.
+Defining any `[[server]]` replaces the built-in list wholesale. `url` also takes `unix:<path>` to
+dial a server's unix socket directly, with `%t` for `$XDG_RUNTIME_DIR` as in systemd units — e.g.
+`unix:%t/loom/loom.sock`.
 
 ## Keys
 
@@ -117,6 +126,54 @@ Reading conventions:
 - `(55.1) idle` in parentheses is the **last** reading, not a current one.
 - `—` means the data does not exist yet, which is not the same as zero — the per-position
   speculation series don't materialise until the first draft.
+
+## loom-serve
+
+A `[[server]]` with `kind = "loom"` points at AMD HRX Loom's `loom-serve` (verified against
+hrx-loom 0.3.0 serving Inkling-2-Mini Q8). It is a different animal from a llama-server router,
+and the pane says so:
+
+```
+│ ▏loom · thinkingmachines/Inkling-2-Mini                                             32K ctx  │
+│   decode                                              ▁▁▁▁▁▁▁▆█████████████   30.0 tok/s  │
+│   prefill                                             ▁▆█▇█▇▁▁▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s  │
+│   busy  99%   ttft 284ms                                                                  │
+│   rows ▓░░░ 1/4  decode 1 · prefill 0   queue 0   kv 21K/32K                              │
+```
+
+- **busy** — share of wall-clock the model spent executing (`model_duration`) over the last 5 s.
+  llama-server has no equivalent.
+- **ttft** — server-side time to first output, from the `first_output_seconds` histogram, for the
+  requests that got there in the last interval that saw any.
+- **draft** — speculative acceptance; shown only once the deployment has drafted.
+- **rows / queue / kv** — loom's rows are llama's slots under another name; `kv` is the token pool,
+  which between requests is mostly prefix cache.
+- No unload. The picker never lists loom models, and the unloader refuses one if asked: loom has no
+  "unload that only frees" — deactivating weights needs elastic pool backing, which the cards
+  advise against, and `unregister` deletes the deployment until something re-registers it.
+
+How it is read, and why — all measured live on 2026-11-30:
+
+**Liveness is `/healthz`, inventory is `/v1/models`, everything else is one `/metrics`.** Loom's
+`/health` answers 503 until a deployment is ready, which would paint an up server as down. There
+is no per-model URL: one `/metrics` body carries every model, told apart by a `model` label whose
+value is exactly the `/v1/models` id. Only `loom.registration == "ready"` models are shown.
+
+**`/metrics` never blocks and its counters move live.** 2891 back-to-back scrapes through a
+4.5k-token prefill and 256-token decode: the longest took 8 ms. So unlike llama-server there is no
+stalled-read problem, and no `/slots` side-channel — `/metrics` alone is the live source.
+
+**But the counters land one epoch at a time, so the readouts are rated by model time.** Prefill
+commits a 512-token chunk per ~0.4 s epoch; over one wall-clock second that reads 1024 or 1536
+tok/s depending on whether two or three chunks landed, and busy swings 77 %–121 %, on a model
+prefilling at a steady 1264 tok/s. `model_duration` lands with the same epochs, so
+Δtokens / Δ`model_duration` is exact: **1264 tok/s** prefill, **30.0 tok/s** decode, every read.
+It is the convention llama's held rates use already — decode seconds, not wall clock. The traces
+stay on wall-clock so they line up with every other pane, and a read that lands inside one long
+epoch holds rather than reading zero, exactly like a llama prefill batch.
+
+**The draft series exist at zero on a card with no drafter**, so "has it ever proposed" is the
+speculation test, not presence.
 
 ## Findings that contradict the reference doc
 

@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, ServerConfig};
+use crate::config::{Backend, Config, ServerConfig};
 use crate::client::Unloaded;
+use crate::loom::{self, LoomSample};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
 use crate::models::{ModelMeta, Props, Slot};
 use crate::scrape::ServerSnapshot;
@@ -36,6 +37,8 @@ pub struct App {
 pub struct ServerState {
     pub name: String,
     pub host_label: String,
+    /// Decides how a scrape is folded in, and whether its models may be unloaded at all.
+    pub kind: Backend,
     pub health: Health,
     /// Every real id in the inventory, loaded or not — the `1/5` in the status chip.
     pub total_models: usize,
@@ -147,7 +150,35 @@ pub struct ModelState {
     prefill_pending_secs: f64,
     /// True while any slot is mid-request, which is when the live rates mean anything.
     pub processing: bool,
+    /// The loom-serve readings, present only on a loom model. The fields above that loom can
+    /// supply — the live rates, `held`, `rates.accept_rate`, `processing`, the trace — are filled
+    /// from it, so the decode and prefill rows render the same for both servers.
+    pub loom: Option<LoomState>,
 }
+
+/// What a loom-serve model carries beyond the shared fields.
+#[derive(Debug, Default)]
+pub struct LoomState {
+    /// The previous read and when it landed, for deltas. Survives a read that never came back.
+    prev: Option<(LoomSample, Instant)>,
+    pub cur: LoomSample,
+    /// Seconds of reads that landed inside one epoch. The epoch that ends the wait is spread over
+    /// this plus its own interval in the trace, the same treatment llama prefill batches get.
+    pending_secs: f64,
+    /// `(when, model_duration ns)` for the reads inside [`BUSY_WINDOW`], oldest first.
+    busy_window: VecDeque<(Instant, f64)>,
+    /// Share of wall-clock the model spent executing over [`BUSY_WINDOW`].
+    pub busy: Option<f64>,
+    /// Server-side time to first output, averaged over the requests that got there during the
+    /// last interval that saw any. Held between requests.
+    pub ttft: Option<f64>,
+}
+
+/// How far back the loom busy share looks. `model_duration` lands a whole epoch at a time (a
+/// 512-token prefill chunk is ~0.4 s), so over one second the share swings 77 % → 121 % on a model
+/// that is flat out the whole time. Over five — loom's own dashboard's window — the error is one
+/// epoch in twelve.
+const BUSY_WINDOW: Duration = Duration::from_secs(5);
 
 /// The two `/slots` counters that advance in real time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +235,11 @@ impl App {
             state.props = scrape.props;
             state.error = scrape.error;
             state.stalled = scrape.stalled;
+            if server.kind == Backend::Loom {
+                state.push_loom(scrape.loom, scrape.at);
+                carried.push(state);
+                continue;
+            }
             let reset = scrape
                 .sample
                 .as_ref()
@@ -255,14 +291,19 @@ impl App {
     // Unload
     // ------------------------------------------------------------------------------------------
 
-    /// The loaded set of every dispatcher, flattened in body order.
+    /// The loaded set of every llama-server dispatcher, flattened in body order.
     ///
     /// Rebuilt on demand rather than cached when the picker opens: the overlay stays up across
     /// ticks, and a cached list would go on offering ids that have since gone away.
+    ///
+    /// Loom models are never offered. Loom has no unload that only frees: deactivating weights
+    /// needs elastic pool backing (the cards recommend fixed, which refuses), and `unregister`
+    /// removes the deployment until something re-registers it — a different, irreversible act.
     pub fn unload_targets(&self) -> Vec<UnloadTarget<'_>> {
         self.servers
             .iter()
             .enumerate()
+            .filter(|(_, s)| s.kind == Backend::Llama)
             .flat_map(|(server, s)| {
                 s.models.iter().map(move |model| UnloadTarget {
                     server,
@@ -276,7 +317,13 @@ impl App {
     /// `u`. An empty modal is worse than no modal, so with nothing loaded this says so instead.
     pub fn open_picker(&mut self) {
         if self.unload_targets().is_empty() {
-            self.notice = Some(Notice::now("nothing is loaded", NoticeKind::Done));
+            let loom_only = self.servers.iter().any(|s| !s.models.is_empty());
+            let text = if loom_only {
+                "nothing unloadable is loaded — loom models are read-only here"
+            } else {
+                "nothing is loaded"
+            };
+            self.notice = Some(Notice::now(text, NoticeKind::Done));
         } else {
             self.overlay = Overlay::Picker { cursor: 0 };
         }
@@ -325,6 +372,7 @@ impl ServerState {
         ServerState {
             name: cfg.name.clone(),
             host_label: cfg.host_label(),
+            kind: cfg.kind,
             health: Health::Unknown,
             total_models: 0,
             models: Vec::new(),
@@ -358,6 +406,7 @@ impl ModelState {
             prev_slots_at: None,
             prefill_pending_secs: 0.0,
             processing: false,
+            loom: None,
         }
     }
 
@@ -481,6 +530,97 @@ impl ModelState {
         self.cur = Some(sample);
     }
 
+    /// Fold one loom-serve `/metrics` read in.
+    ///
+    /// Loom's counters move as the model works, so this is the whole live path — there is no slot
+    /// read beside it, and no completion-time figure to fall back on.
+    ///
+    /// **The readouts are rated per second of model time, not wall-clock.** Every counter lands a
+    /// whole epoch at a time, and `model_duration` lands with them, so Δtokens / Δ`model_duration`
+    /// is exact however the reads fall. Over wall-clock the same prefill reads 1024 or 1536 tok/s
+    /// depending on whether two or three 0.4 s chunks happened to land inside the second (live,
+    /// 2026-11-30) — and it is the same convention llama's held rates use: decode seconds, so the
+    /// idle tail of a request doesn't dilute it. The trace, which has to share an x-axis with
+    /// every other pane, stays on wall-clock.
+    ///
+    /// A read that lands inside one long epoch sees nothing commit even though the model is flat
+    /// out. That read holds, and its wait is carried into the span the epoch is spread over in the
+    /// trace once it lands — the treatment a llama prefill batch gets.
+    fn push_loom(&mut self, read: Option<LoomSample>, at: Instant) {
+        let st = self.loom.get_or_insert_with(LoomState::default);
+        let Some(cur) = read else {
+            // The read didn't land. Keep `prev` as the baseline the next one diffs against, and
+            // leave the trace alone: the interval isn't over, it just hasn't been measured.
+            self.live_decode_tps = None;
+            self.live_prefill_tps = None;
+            return;
+        };
+        if st.prev.as_ref().is_some_and(|(_, p)| at.duration_since(*p).as_secs_f64() <= 1e-3) {
+            return;
+        }
+        self.processing = cur.is_busy();
+        let prev = st.prev.take();
+        let reset = prev.as_ref().is_some_and(|(p, _)| cur.is_reset_from(p));
+        if reset {
+            st.busy_window.clear();
+        }
+        st.busy = busy_share(&mut st.busy_window, at, cur.model_ns);
+        let measured = prev.as_ref().filter(|_| !reset).and_then(|(p, prev_at)| {
+            Some((loom::delta(p, &cur)?, *prev_at, at.duration_since(*prev_at).as_secs_f64()))
+        });
+
+        match measured {
+            Some((d, prev_at, dt)) if d.landed || !self.processing => {
+                let span = st.pending_secs + dt;
+                st.pending_secs = 0.0;
+                // Model time when the series moved; wall-clock only on a build without it.
+                let clock = if d.model_ns > 0.0 { d.model_ns / 1e9 } else { span };
+                let decode_tps = d.decoded / clock;
+                let prefill_tps = d.prefilled / clock;
+                self.live_decode_tps = Some(decode_tps);
+                self.live_prefill_tps = Some(prefill_tps);
+                if self.processing {
+                    // Held figures are what the model did while it had work. Prefill and decode
+                    // alternate within a request, so a zero here is the other phase, not a reading.
+                    if decode_tps > 0.0 {
+                        self.held.decode_tps = Some(decode_tps);
+                    }
+                    if prefill_tps > 0.0 {
+                        self.held.prefill_tps = Some(prefill_tps);
+                    }
+                }
+                self.rates.accept_rate =
+                    (d.draft_proposed > 0.0).then(|| d.draft_accepted / d.draft_proposed);
+                self.held.accept_rate = self.rates.accept_rate.or(self.held.accept_rate);
+                if d.first_output_count > 0.0 {
+                    st.ttft = Some(d.first_output_sum / d.first_output_count);
+                }
+                // Wall-clock tokens, spread at the span's rate over this interval only: earlier
+                // buckets have closed and repeated the last value, which is the right picture of
+                // a model mid-epoch.
+                let share = dt / span;
+                self.trace.add(prev_at, at, Some(d.decoded * share), Some(d.prefilled * share));
+            }
+            Some((_, prev_at, dt)) => {
+                st.pending_secs += dt;
+                self.trace.add(prev_at, at, None, None);
+            }
+            None => {
+                if reset {
+                    // A new incarnation: the held readings describe a process that is gone.
+                    self.rates = Rates::default();
+                    self.held = Rates::default();
+                    st.ttft = None;
+                }
+                self.live_decode_tps = None;
+                self.live_prefill_tps = None;
+                st.pending_secs = 0.0;
+            }
+        }
+        st.prev = Some((cur, at));
+        st.cur = cur;
+    }
+
     /// True when no slot is mid-request.
     pub fn is_idle(&self) -> bool {
         !self.processing
@@ -563,6 +703,21 @@ impl ModelState {
     pub fn slots_available(&self) -> bool {
         self.props.as_ref().is_none_or(|p| p.endpoint_slots)
     }
+}
+
+/// Record one `model_duration` reading and return the executing share of wall-clock across the
+/// window, or `None` until two reads span some time. Clamped: an epoch that started before the
+/// window's first read lands its whole duration inside it, and past 100 % is that boundary, not a
+/// reading.
+fn busy_share(window: &mut VecDeque<(Instant, f64)>, at: Instant, model_ns: f64) -> Option<f64> {
+    window.push_back((at, model_ns));
+    while window.len() > 2 && window.front().is_some_and(|(t, _)| at.duration_since(*t) > BUSY_WINDOW)
+    {
+        window.pop_front();
+    }
+    let (t0, ns0) = *window.front()?;
+    let secs = at.duration_since(t0).as_secs_f64();
+    (secs > 1e-3).then(|| ((model_ns - ns0) / (secs * 1e9)).clamp(0.0, 1.0))
 }
 
 /// One slot's counters at both ends of an interval, and whether it is still mid-request.
@@ -700,6 +855,7 @@ mod tests {
                     sample,
                     slots,
                     props: None,
+                    loom: None,
                     error: None,
                     stalled,
                 }],
@@ -709,6 +865,206 @@ mod tests {
         fn model(&self) -> &ModelState {
             &self.app.servers[0].models[0]
         }
+
+        /// The default config's loom-serve entry.
+        fn loom_index(&self) -> usize {
+            self.app.servers.iter().position(|s| s.kind == Backend::Loom).unwrap()
+        }
+
+        /// One loom `/metrics` read, a second after the last. `None` is a read that never landed.
+        fn loom_tick(&mut self, read: Option<LoomSample>) {
+            self.n += 1;
+            let index = self.loom_index();
+            self.app.apply(ServerSnapshot {
+                index,
+                health: Ok(()),
+                total_models: 1,
+                models: vec![ModelScrape {
+                    id: "inkling".to_string(),
+                    at: self.base + Duration::from_secs(self.n),
+                    meta: None,
+                    sample: None,
+                    slots: None,
+                    props: None,
+                    stalled: read.is_none(),
+                    loom: read,
+                    error: None,
+                }],
+            });
+        }
+
+        fn loom_model(&self) -> &ModelState {
+            &self.app.servers[self.loom_index()].models[0]
+        }
+    }
+
+    /// A loom read with one request in flight. `epochs` is the scheduler steps completed so far.
+    fn loom(epochs: f64, decoded: f64, prefilled: f64, model_secs: f64) -> LoomSample {
+        LoomSample {
+            incarnation: Some(1),
+            decode_tokens: decoded,
+            prefill_tokens: prefilled,
+            model_ns: model_secs * 1e9,
+            epochs: Some(epochs),
+            active: 1.0,
+            decode_rows: 1.0,
+            ..LoomSample::default()
+        }
+    }
+
+    fn idle_loom(s: LoomSample) -> LoomSample {
+        LoomSample { active: 0.0, decode_rows: 0.0, prefill_rows: 0.0, ..s }
+    }
+
+    #[test]
+    fn loom_rates_come_straight_from_the_metrics_counters() {
+        // No /slots on loom, and none needed: its counters move token by token.
+        let mut t = Ticker::new();
+        t.loom_tick(Some(loom(100.0, 0.0, 512.0, 0.0)));
+        t.loom_tick(Some(loom(132.0, 32.0, 512.0, 1.0)));
+        t.loom_tick(Some(loom(162.0, 62.0, 512.0, 1.9)));
+        let m = t.loom_model();
+        assert!(m.processing);
+        // 30 tokens in 0.9 s of model time: the readout is the model's pace...
+        let tps = m.live_decode_tps.unwrap();
+        assert!((tps - 30.0 / 0.9).abs() < 1e-9, "got {tps}");
+        assert_eq!(m.live_prefill_tps, Some(0.0));
+        // ...while the trace is tokens per wall-clock second, comparable with every other pane.
+        assert_eq!(m.decode_history(), &vec![Some(32.0), Some(30.0)]);
+        let busy = m.loom.as_ref().unwrap().busy.unwrap();
+        assert!((busy - 0.95).abs() < 1e-9, "1.9 s of model time over 2 s: {busy}");
+        // The llama-only readings stay empty rather than being invented.
+        assert!(m.cur.is_none() && m.slots.is_empty());
+    }
+
+    #[test]
+    fn loom_prefill_reads_steady_however_the_chunks_fall_into_the_reads() {
+        // Live, 2026-11-30: 512-token chunks landing every ~0.4 s, so one-second wall-clock deltas
+        // alternate 1024 / 1536 tok/s on a model prefilling at a dead steady ~1280. Rated by the
+        // model time that landed with them, every read says the same thing.
+        let mut t = Ticker::new();
+        let at = |chunks: f64| LoomSample {
+            prefill_rows: 1.0,
+            decode_rows: 0.0,
+            ..loom(chunks, 0.0, chunks * 512.0, chunks * 0.4)
+        };
+        t.loom_tick(Some(at(0.0)));
+        for chunks in [2.0, 5.0, 7.0, 10.0] {
+            t.loom_tick(Some(at(chunks)));
+            let rate = t.loom_model().live_prefill_tps.unwrap();
+            assert!((rate - 1280.0).abs() < 1e-6, "after {chunks} chunks: {rate}");
+        }
+        // The trace stays wall-clock: what actually got prefilled in each second.
+        assert_eq!(
+            t.loom_model().prefill_history(),
+            &vec![Some(1024.0), Some(1536.0), Some(1024.0), Some(1536.0)]
+        );
+        let busy = t.loom_model().loom.as_ref().unwrap().busy.unwrap();
+        assert!(busy > 0.99, "flat out over the window: {busy}");
+    }
+
+    #[test]
+    fn a_loom_read_inside_one_epoch_holds_and_the_epoch_is_spread_over_its_wait() {
+        // A 512-token prefill chunk deep in a long context can outlast the poll interval. Reads
+        // inside it see no counter move; that is an unfinished measurement, not 0 tok/s.
+        let mut t = Ticker::new();
+        let chunk = |epochs, prefilled, model_secs| LoomSample {
+            prefill_rows: 1.0,
+            decode_rows: 0.0,
+            ..loom(epochs, 0.0, prefilled, model_secs)
+        };
+        t.loom_tick(Some(chunk(10.0, 0.0, 0.0)));
+        t.loom_tick(Some(chunk(11.0, 512.0, 1.0)));
+        assert_eq!(t.loom_model().live_prefill_tps, Some(512.0));
+
+        t.loom_tick(Some(chunk(11.0, 512.0, 1.0)));
+        t.loom_tick(Some(chunk(11.0, 512.0, 1.0)));
+        let m = t.loom_model();
+        assert_eq!(m.live_prefill_tps, Some(512.0), "the last measured rate stands");
+        assert_eq!(m.prefill_history(), &vec![Some(512.0); 3], "and the trace repeats it");
+
+        // The epoch lands having run 3 s: the readout is its own pace, and the trace gets the
+        // span's rate rather than 512 tokens spiked into the second that saw them.
+        t.loom_tick(Some(chunk(12.0, 1024.0, 4.0)));
+        let m = t.loom_model();
+        let rate = m.live_prefill_tps.unwrap();
+        assert!((rate - 512.0 / 3.0).abs() < 1e-9, "got {rate}");
+        let last = m.prefill_history().back().copied().flatten().unwrap();
+        assert!((last - 512.0 / 3.0).abs() < 1e-9, "got {last}");
+    }
+
+    #[test]
+    fn an_idle_loom_model_reads_zero_and_holds_what_it_last_did() {
+        let mut t = Ticker::new();
+        t.loom_tick(Some(loom(0.0, 0.0, 0.0, 0.0)));
+        t.loom_tick(Some(loom(40.0, 40.0, 0.0, 1.0)));
+        // Finished: nothing in flight and no epoch completing is a true zero, not a hold.
+        t.loom_tick(Some(idle_loom(loom(40.0, 40.0, 0.0, 1.0))));
+        t.loom_tick(Some(idle_loom(loom(40.0, 40.0, 0.0, 1.0))));
+        let m = t.loom_model();
+        assert!(m.is_idle());
+        assert_eq!(m.live_decode_tps, Some(0.0));
+        assert_eq!(m.decode_history().back(), Some(&Some(0.0)));
+        assert_eq!(m.held.decode_tps, Some(40.0), "the readout keeps what the request ran at");
+        // One busy second out of three, and falling as the window slides past the request.
+        let busy = m.loom.as_ref().unwrap().busy.unwrap();
+        assert!((busy - 1.0 / 3.0).abs() < 1e-9, "got {busy}");
+    }
+
+    #[test]
+    fn a_loom_read_that_never_lands_keeps_its_baseline() {
+        let mut t = Ticker::new();
+        t.loom_tick(Some(loom(0.0, 0.0, 0.0, 0.0)));
+        t.loom_tick(None);
+        t.loom_tick(None);
+        assert!(t.loom_model().stalled);
+        assert!(t.loom_model().decode_history().is_empty(), "the interval is unmeasured, not idle");
+        t.loom_tick(Some(loom(90.0, 90.0, 0.0, 3.0)));
+        let m = t.loom_model();
+        assert_eq!(m.live_decode_tps, Some(30.0), "90 tokens over the 3 s since the last read");
+        assert_eq!(m.decode_history(), &vec![Some(30.0); 3]);
+    }
+
+    #[test]
+    fn a_loom_re_registration_drops_the_old_process_readings() {
+        let mut t = Ticker::new();
+        let drafting = |epochs, decoded, proposed, accepted| LoomSample {
+            draft_proposed: Some(proposed),
+            draft_accepted: Some(accepted),
+            first_output_sum: 0.5,
+            first_output_count: 1.0,
+            ..loom(epochs, decoded, 0.0, 0.0)
+        };
+        t.loom_tick(Some(drafting(0.0, 0.0, 0.0, 0.0)));
+        t.loom_tick(Some(LoomSample {
+            first_output_sum: 1.4,
+            first_output_count: 3.0,
+            ..drafting(10.0, 30.0, 40.0, 30.0)
+        }));
+        {
+            let m = t.loom_model();
+            assert_eq!(m.rates.accept_rate, Some(0.75));
+            let ttft = m.loom.as_ref().unwrap().ttft.unwrap();
+            assert!((ttft - 0.45).abs() < 1e-9, "(1.4 - 0.5) s over two first outputs: {ttft}");
+        }
+        // Re-registered: a new incarnation, its counters already past the old ones.
+        t.loom_tick(Some(LoomSample { incarnation: Some(2), ..drafting(50.0, 100.0, 90.0, 80.0) }));
+        let m = t.loom_model();
+        assert_eq!(m.live_decode_tps, None, "nothing comparable across two processes");
+        assert_eq!(m.held.decode_tps, None);
+        assert_eq!(m.held.accept_rate, None);
+        assert_eq!(m.loom.as_ref().unwrap().ttft, None);
+    }
+
+    #[test]
+    fn loom_models_are_never_offered_for_unloading() {
+        let mut t = Ticker::new();
+        t.loom_tick(Some(loom(0.0, 0.0, 0.0, 0.0)));
+        assert!(t.app.unload_targets().is_empty());
+        t.app.open_picker();
+        assert_eq!(t.app.overlay, Overlay::None);
+        // Not "nothing is loaded": something is, it just isn't ours to unload.
+        assert!(t.app.notice.as_ref().unwrap().text.contains("read-only"));
     }
 
     #[test]
@@ -1028,6 +1384,7 @@ mod tests {
                 sample: Some(sample(1.0, 1.0)),
                 slots: Some(Vec::new()),
                 props: None,
+                loom: None,
                 error: None,
                 stalled: false,
             }],
@@ -1053,6 +1410,7 @@ mod tests {
                     sample: None,
                     slots: Some(Vec::new()),
                     props: None,
+                    loom: None,
                     error: None,
                     stalled: false,
                 })

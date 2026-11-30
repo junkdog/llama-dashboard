@@ -27,11 +27,18 @@ poll_interval_ms = 1000
 bucket_ms = 2000
 history   = 120
 
-# One [[server]] block per llama-server dispatcher. Defining any block replaces this list
-# wholesale. `name` and `url` are required; `timeout_ms` defaults to 20000. It has to be far
-# longer than the poll interval: llama-server only services /slots and /metrics between physical
-# batches, so a prefill over a long context blocks them for seconds at a time. A timeout short
-# enough to trip on that turns the whole prefill into a run of gaps.
+# One [[server]] block per dispatcher. Defining any block replaces this list wholesale. `name`
+# and `url` are required; `timeout_ms` defaults to 20000. It has to be far longer than the poll
+# interval: llama-server only services /slots and /metrics between physical batches, so a prefill
+# over a long context blocks them for seconds at a time. A timeout short enough to trip on that
+# turns the whole prefill into a run of gaps.
+#
+# `kind` is "llama" (the default: a llama-server router) or "loom" (AMD's loom-serve: one process
+# serving every registered model, read through /healthz, /v1/models and one /metrics per tick).
+# Loom models are shown but never offered for unloading.
+#
+# `url` may also be `unix:<path>` to talk to a server's unix socket directly (loom-serve's
+# `--listen=unix:path`), with `%t` standing for $XDG_RUNTIME_DIR as in systemd units.
 
 [[server]]
 name = "rocm"
@@ -40,7 +47,40 @@ url  = "http://127.0.0.1:11435"
 [[server]]
 name = "vulkan"
 url  = "http://127.0.0.1:11437"
+
+[[server]]
+name = "loom"
+url  = "http://127.0.0.1:11439"
+kind = "loom"
 "#;
+
+/// The URL base requests are built on when the transport is a unix socket: reqwest ignores the
+/// host and dials the socket, so only the path matters.
+const UNIX_BASE: &str = "http://localhost";
+
+/// Which server a `[[server]]` block points at. The two share nothing below the HTTP layer:
+/// different inventory shapes, different health semantics, and a different live-rate source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// A `llama-server` router: per-model `?model=` endpoints, `/slots` for live rates.
+    #[default]
+    Llama,
+    /// AMD HRX Loom's `loom-serve`: no per-model URLs, live `/metrics` counters labelled by model.
+    Loom,
+}
+
+impl Backend {
+    /// Liveness of the server itself, independent of whether anything is loaded. Loom's `/health`
+    /// is the wrong one: it answers 503 until a deployment accepts inference, which would paint a
+    /// running server with nothing ready as unreachable. `/healthz` is its management liveness.
+    pub const fn health_path(self) -> &'static str {
+        match self {
+            Backend::Llama => "/health",
+            Backend::Loom => "/healthz",
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -63,11 +103,15 @@ pub struct Config {
 pub struct ServerConfig {
     /// Short label shown in the status chip and on every model row.
     pub name: String,
-    /// Router base URL, e.g. `http://127.0.0.1:11435`. No trailing path.
+    /// Base URL, e.g. `http://127.0.0.1:11435`, no trailing path — or `unix:<path>` for a server's
+    /// own unix socket, `%t` standing for `$XDG_RUNTIME_DIR`.
     pub url: String,
     /// Per-request wall-clock cap. Has to outlast one physical batch — see [`default_timeout_ms`].
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// What is listening at `url`. Defaults to llama-server.
+    #[serde(default)]
+    pub kind: Backend,
 }
 
 impl Default for Config {
@@ -81,11 +125,19 @@ impl Default for Config {
                     name: "rocm".to_string(),
                     url: "http://127.0.0.1:11435".to_string(),
                     timeout_ms: default_timeout_ms(),
+                    kind: Backend::Llama,
                 },
                 ServerConfig {
                     name: "vulkan".to_string(),
                     url: "http://127.0.0.1:11437".to_string(),
                     timeout_ms: default_timeout_ms(),
+                    kind: Backend::Llama,
+                },
+                ServerConfig {
+                    name: "loom".to_string(),
+                    url: "http://127.0.0.1:11439".to_string(),
+                    timeout_ms: default_timeout_ms(),
+                    kind: Backend::Loom,
                 },
             ],
         }
@@ -157,8 +209,11 @@ impl Config {
 
 impl ServerConfig {
     /// `:11435` — the compact host label for the status chip. Falls back to the whole URL when
-    /// there is no port to pick out.
+    /// there is no port to pick out. A unix socket is labelled by its file name.
     pub fn host_label(&self) -> String {
+        if let Some(path) = self.url.strip_prefix(UNIX_PREFIX) {
+            return path.rsplit('/').next().unwrap_or(path).to_string();
+        }
         let after_scheme = self.url.split_once("//").map_or(self.url.as_str(), |(_, r)| r);
         let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
         match authority.rsplit_once(':') {
@@ -168,10 +223,32 @@ impl ServerConfig {
     }
 
     /// Base with any trailing slash removed, so `format!("{base}/metrics")` is always well-formed.
+    /// For a unix socket only the path of a request matters, so this is a fixed placeholder host.
     pub fn base(&self) -> &str {
+        if self.url.starts_with(UNIX_PREFIX) {
+            return UNIX_BASE;
+        }
         self.url.trim_end_matches('/')
     }
+
+    /// The socket to dial for a `unix:` URL, with `%t` expanded to `$XDG_RUNTIME_DIR`. `Ok(None)`
+    /// for plain TCP. Resolved when the client is built rather than when the config is parsed, so
+    /// a missing runtime dir is that one server's error, not a fatal config.
+    pub fn unix_socket(&self) -> Result<Option<PathBuf>> {
+        let Some(path) = self.url.strip_prefix(UNIX_PREFIX) else {
+            return Ok(None);
+        };
+        if !path.contains("%t") {
+            return Ok(Some(PathBuf::from(path)));
+        }
+        let runtime = dirs::runtime_dir()
+            .context("`%t` in a unix: url needs $XDG_RUNTIME_DIR, which is not set")?;
+        Ok(Some(PathBuf::from(path.replace("%t", &runtime.to_string_lossy()))))
+    }
 }
+
+/// Spelled the way `loom-serve --listen=unix:path` spells it.
+const UNIX_PREFIX: &str = "unix:";
 
 #[cfg(test)]
 mod tests {
@@ -182,10 +259,28 @@ mod tests {
         let cfg = Config::from_toml_str("").unwrap();
         assert_eq!(cfg.poll_interval_ms, 1000);
         assert_eq!(cfg.history, 120);
-        assert_eq!(cfg.servers.len(), 2);
+        assert_eq!(cfg.servers.len(), 3);
         assert_eq!(cfg.servers[0].name, "rocm");
         assert_eq!(cfg.servers[1].url, "http://127.0.0.1:11437");
         assert_eq!(cfg.servers[0].timeout_ms, 20_000);
+        assert_eq!(cfg.servers[0].kind, Backend::Llama);
+        assert_eq!(cfg.servers[2].kind, Backend::Loom);
+    }
+
+    #[test]
+    fn kind_defaults_to_llama_and_rejects_unknown_backends() {
+        let cfg = Config::from_toml_str(
+            "[[server]]\nname = \"a\"\nurl = \"http://x:1\"\n\
+             [[server]]\nname = \"b\"\nurl = \"http://x:2\"\nkind = \"loom\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.servers[0].kind, Backend::Llama);
+        assert_eq!(cfg.servers[1].kind, Backend::Loom);
+        // A typo'd kind must not quietly become llama-server and poll the wrong endpoints.
+        assert!(
+            Config::from_toml_str("[[server]]\nname = \"a\"\nurl = \"http://x:1\"\nkind = \"lom\"\n")
+                .is_err()
+        );
     }
 
     #[test]
@@ -216,11 +311,36 @@ mod tests {
             name: "n".to_string(),
             url: url.to_string(),
             timeout_ms: 2000,
+            kind: Backend::Llama,
         };
         assert_eq!(mk("http://127.0.0.1:11435").host_label(), ":11435");
         assert_eq!(mk("http://localhost:11437/").host_label(), ":11437");
         // No port to pick out: fall back to the full URL rather than inventing one.
         assert_eq!(mk("http://example.test").host_label(), "http://example.test");
+        assert_eq!(mk("unix:%t/loom/loom.sock").host_label(), "loom.sock");
+    }
+
+    #[test]
+    fn a_unix_url_dials_the_socket_with_runtime_dir_expanded() {
+        let mk = |url: &str| ServerConfig {
+            name: "n".to_string(),
+            url: url.to_string(),
+            timeout_ms: 2000,
+            kind: Backend::Loom,
+        };
+        let tcp = mk("http://127.0.0.1:11439/");
+        assert_eq!(tcp.unix_socket().unwrap(), None);
+        assert_eq!(tcp.base(), "http://127.0.0.1:11439");
+
+        let fixed = mk("unix:/run/loom/loom.sock");
+        assert_eq!(fixed.unix_socket().unwrap(), Some(PathBuf::from("/run/loom/loom.sock")));
+        // The host is a placeholder; requests are still built as ordinary URLs on it.
+        assert_eq!(fixed.base(), UNIX_BASE);
+
+        if let Some(runtime) = dirs::runtime_dir() {
+            let expanded = mk("unix:%t/loom/loom.sock").unix_socket().unwrap().unwrap();
+            assert_eq!(expanded, runtime.join("loom/loom.sock"));
+        }
     }
 
     #[test]
@@ -253,6 +373,7 @@ mod tests {
         for (a, b) in from_template.servers.iter().zip(&defaults.servers) {
             assert_eq!(a.url, b.url);
             assert_eq!(a.timeout_ms, b.timeout_ms);
+            assert_eq!(a.kind, b.kind);
         }
     }
 }

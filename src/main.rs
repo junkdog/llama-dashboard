@@ -8,6 +8,9 @@
 //! Polling is strictly read-only: every scrape is a GET carrying `autoload=false`, so it can never
 //! load a model — and therefore never evict the resident one on a `--models-max 1` dispatcher.
 //! `u` is the one deliberate write, and it only ever unloads.
+//!
+//! A `[[server]]` with `kind = "loom"` is AMD's loom-serve instead: one process, one `/metrics`
+//! for every model, and nothing the dashboard will write to.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +24,7 @@ mod app;
 mod client;
 mod config;
 mod event;
+mod loom;
 mod metrics;
 mod models;
 mod scrape;
@@ -148,9 +152,10 @@ fn print_usage() {
            llama-dashboard [--config <path>]\n  \
            llama-dashboard --print-default-config\n\n\
          Config is read from $LLAMA_DASHBOARD_CONFIG, else $XDG_CONFIG_HOME/llama-dashboard.toml,\n\
-         else ~/.config/llama-dashboard.toml. With no file at all it polls 127.0.0.1:11435 and\n\
-         :11437.\n\n\
-         Polling is read-only and can never load a model; `u` picks one to unload.\n\n\
+         else ~/.config/llama-dashboard.toml. With no file at all it polls llama-server on\n\
+         127.0.0.1:11435 and :11437, and loom-serve on :11439.\n\n\
+         Polling is read-only and can never load a model; `u` picks a llama-server model to\n\
+         unload.\n\n\
          KEYS: jk/↓↑ scroll · f/b page · g/G top/bottom · p pause · r refresh\n      \
          u unload · ? help · q quit"
     );

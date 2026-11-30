@@ -1,4 +1,5 @@
-//! One scraper thread per dispatcher, feeding the UI thread over an `mpsc` channel.
+//! One scraper thread per dispatcher, feeding the UI thread over an `mpsc` channel. A loom-serve
+//! dispatcher is polled by [`poll_loom`] instead: one `/metrics` covers all of its models.
 //!
 //! No async runtime: a tick is a handful of loopback requests (at most one loaded model on a
 //! `--models-max 1` dispatcher, four on the other), so `std::thread::scope` for the per-model
@@ -10,9 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::client::{Scraped, ServerClient};
-use crate::config::ServerConfig;
+use crate::config::{Backend, ServerConfig};
+use crate::loom::{self, LoomSample};
 use crate::metrics::Sample;
-use crate::models::{ModelEntry, Props, Slot};
+use crate::models::{LoomModelEntry, ModelEntry, Props, Slot};
 
 /// Shared control surface for the scraper threads: pause, force-refresh, shutdown.
 #[derive(Default)]
@@ -64,6 +66,10 @@ pub struct ModelScrape {
     /// would throw away the counters the next read has to diff against.
     pub slots: Option<Vec<Slot>>,
     pub props: Option<Props>,
+    /// Set on a loom-serve model in place of `sample`/`slots`/`props`, which stay `None` there.
+    /// `None` on a loom model means its read didn't land this tick, exactly as `slots: None` does
+    /// for llama-server.
+    pub loom: Option<LoomSample>,
     /// A real failure worth showing, as opposed to a "not loaded" skip.
     pub error: Option<String>,
     /// A per-model endpoint timed out — the dispatcher is busy, almost always loading a model.
@@ -126,7 +132,10 @@ fn scrape_loop(
         // re-ticks immediately, so the thread paces itself to whatever the server can serve.
         let deadline = Instant::now() + interval;
         if !control.paused.load(Ordering::Relaxed) {
-            let snapshot = poll_once(index, &client, &mut props_cache);
+            let snapshot = match cfg.kind {
+                Backend::Llama => poll_once(index, &client, &mut props_cache),
+                Backend::Loom => poll_loom(index, &client),
+            };
             if tx.send(snapshot).is_err() {
                 return; // UI is gone.
             }
@@ -266,7 +275,67 @@ fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
         sample,
         slots,
         props: None,
+        loom: None,
         error,
         stalled,
     }
+}
+
+/// One tick against loom-serve: liveness, inventory, and a single `/metrics` read for every ready
+/// model at once. There is no per-model fan-out to do — the server labels its series instead of
+/// routing them — and nothing to cache, since `/props` has no loom counterpart.
+fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
+    let down = |e: anyhow::Error| ServerSnapshot {
+        index,
+        health: Err(format!("{e:#}")),
+        total_models: 0,
+        models: Vec::new(),
+    };
+    if let Err(e) = client.health() {
+        return down(e);
+    }
+    let inventory = match client.loom_models() {
+        Ok(v) => v,
+        Err(e) => return down(e),
+    };
+    let total_models = inventory.len();
+    let ready: Vec<_> = inventory.into_iter().filter(LoomModelEntry::is_ready).collect();
+    if ready.is_empty() {
+        return ServerSnapshot { index, health: Ok(()), total_models, models: Vec::new() };
+    }
+
+    let read = client.loom_metrics();
+    let at = Instant::now();
+    let (mut samples, failure, stalled) = match read {
+        Ok(Scraped::Ok(body)) => (loom::parse(&body), None, false),
+        Ok(Scraped::TimedOut) => (Default::default(), None, true),
+        // `loom_metrics` never classifies a response as not-loaded; there is no such signal here.
+        Ok(Scraped::NotLoaded) => (Default::default(), None, false),
+        Err(e) => (Default::default(), Some(format!("{e:#}")), false),
+    };
+
+    let models = ready
+        .into_iter()
+        .map(|entry| {
+            let sample = samples.remove(&entry.id);
+            // A ready model with no series at all means the `model` label isn't the id
+            // `/v1/models` reports — say so rather than drawing a model that never moves.
+            let error = failure.clone().or_else(|| {
+                (sample.is_none() && !stalled)
+                    .then(|| format!("/metrics has no series labelled model=\"{}\"", entry.id))
+            });
+            ModelScrape {
+                meta: Some(entry.meta()),
+                id: entry.id,
+                at,
+                sample: None,
+                slots: None,
+                props: None,
+                loom: sample,
+                error,
+                stalled,
+            }
+        })
+        .collect();
+    ServerSnapshot { index, health: Ok(()), total_models, models }
 }

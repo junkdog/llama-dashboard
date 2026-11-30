@@ -1,4 +1,5 @@
-//! Serde types for the router's JSON endpoints: `/v1/models`, `/slots`, `/props`.
+//! Serde types for the router's JSON endpoints: `/v1/models`, `/slots`, `/props` — and loom-serve's
+//! `/v1/models`, which is OpenAI-shaped too but carries its readiness elsewhere.
 //!
 //! Deliberately partial — unknown fields are ignored, so the ~40-field sampler dump on each slot
 //! and the multi-kilobyte chat template in `/props` are never materialised.
@@ -206,6 +207,47 @@ const fn yes() -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------------------------
+// loom-serve: GET /v1/models
+// ---------------------------------------------------------------------------------------------
+
+/// Loom's inventory. OpenAI-shaped like the router's, but readiness lives in `loom.registration`
+/// rather than `status.value`, and it lists prepared deployments only.
+#[derive(Debug, Deserialize)]
+pub struct LoomModelsResponse {
+    pub data: Vec<LoomModelEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoomModelEntry {
+    pub id: String,
+    #[serde(default)]
+    pub context_length: u64,
+    #[serde(default)]
+    pub loom: LoomRegistration,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LoomRegistration {
+    /// `registered|preparing|ready|retiring|failed|release_failed`. Kept as text: a state this
+    /// build doesn't know about must read as "not ready", not fail the inventory.
+    #[serde(default)]
+    pub registration: String,
+}
+
+impl LoomModelEntry {
+    /// Only a ready deployment is shown. Reads never activate weights on loom, so this is about
+    /// what is worth drawing, not about a footgun.
+    pub fn is_ready(&self) -> bool {
+        self.loom.registration == "ready"
+    }
+
+    /// The header's context figure. Loom reports no resident size or quantization per model.
+    pub fn meta(&self) -> ModelMeta {
+        ModelMeta { n_ctx: self.context_length, n_params: 0, size: 0, ftype: String::new() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +360,28 @@ mod tests {
         // Absent capability keys mean "supported", not "off" — otherwise every panel greys out.
         let bare: Props = serde_json::from_str("{}").unwrap();
         assert!(bare.endpoint_metrics && bare.endpoint_slots);
+    }
+
+    /// Captured live from loom-serve 0.3.0 on :11439, 2026-11-30.
+    const LOOM_MODELS: &str = r#"{"object":"list","data":[
+        {"object":"model","id":"thinkingmachines/Inkling-2-Mini","created":1796070755,"owned_by":"local",
+         "input_modalities":["text"],"output_modalities":["text"],
+         "reasoning":true,"supported_reasoning_levels":["none","minimal","low","medium","high","xhigh"],
+         "default_reasoning_level":"high","context_length":32768,"limits":{"max_output_tokens":32768},
+         "loom":{"kind":"text","endpoint":"/v1/chat/completions","tokenize":true,"input_tokens":true,
+                 "variants":{"selected":1,"count":1},"incarnation":1,"registration":"ready",
+                 "device":"device","pool":"pool"}},
+        {"object":"model","id":"warming-up","loom":{"registration":"preparing"}},
+        {"object":"model","id":"bare"}
+    ]}"#;
+
+    #[test]
+    fn loom_inventory_reads_registration_not_router_status() {
+        let r: LoomModelsResponse = serde_json::from_str(LOOM_MODELS).unwrap();
+        assert_eq!(r.data.len(), 3);
+        assert!(r.data[0].is_ready());
+        assert_eq!(r.data[0].meta().n_ctx, 32_768);
+        assert!(!r.data[1].is_ready(), "preparing is not ready");
+        assert!(!r.data[2].is_ready(), "no registration at all is not ready either");
     }
 }

@@ -147,6 +147,7 @@ mod tests {
                             .collect(),
                     ),
                     props: None,
+                    loom: None,
                     error: None,
                     stalled: false,
                 })

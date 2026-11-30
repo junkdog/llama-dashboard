@@ -1,4 +1,7 @@
-//! Blocking HTTP client for one llama-server dispatcher.
+//! Blocking HTTP client for one dispatcher: a llama-server router or a loom-serve process.
+//!
+//! Loom has no per-model URLs at all — its reads are server-scoped and label their series — so
+//! everything below about per-model requests and `autoload` is llama-server's alone.
 //!
 //! Every per-model *read* goes through [`ServerClient::get_model`], which is the single place
 //! `autoload=false` is attached. That matters more than it looks: a bare
@@ -17,7 +20,10 @@ use reqwest::blocking::{Client, Response};
 use reqwest::StatusCode;
 
 use crate::config::ServerConfig;
-use crate::models::{ModelEntry, ModelsResponse, Props, SYNTHETIC_DEFAULT_ID, Slot};
+use crate::models::{
+    LoomModelEntry, LoomModelsResponse, ModelEntry, ModelsResponse, Props, SYNTHETIC_DEFAULT_ID,
+    Slot,
+};
 
 /// Outcome of a per-model scrape.
 ///
@@ -59,21 +65,28 @@ const UNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct ServerClient {
     base: String,
+    health_path: &'static str,
     http: Client,
 }
 
 impl ServerClient {
     pub fn new(cfg: &ServerConfig) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(Duration::from_millis(cfg.timeout_ms))
-            .build()
-            .context("building HTTP client")?;
-        Ok(ServerClient { base: cfg.base().to_string(), http })
+        let mut builder = Client::builder().timeout(Duration::from_millis(cfg.timeout_ms));
+        if let Some(socket) = cfg.unix_socket()? {
+            builder = builder.unix_socket(socket);
+        }
+        let http = builder.build().context("building HTTP client")?;
+        Ok(ServerClient {
+            base: cfg.base().to_string(),
+            health_path: cfg.kind.health_path(),
+            http,
+        })
     }
 
-    /// Router liveness. Distinguishes "dispatcher down" from "dispatcher up, nothing loaded".
+    /// Server liveness. Distinguishes "dispatcher down" from "dispatcher up, nothing loaded" —
+    /// which is why loom is asked at `/healthz` rather than its `/health`.
     pub fn health(&self) -> Result<()> {
-        let url = format!("{}/health", self.base);
+        let url = format!("{}{}", self.base, self.health_path);
         let resp = self
             .http
             .get(&url)
@@ -89,20 +102,48 @@ impl ServerClient {
     /// Router inventory, with the synthetic `DEFAULT` entry filtered out — it is materialised from
     /// the `[DEFAULT]` ini section and is never loadable.
     pub fn models(&self) -> Result<Vec<ModelEntry>> {
-        let url = format!("{}/v1/models", self.base);
+        let parsed: ModelsResponse = self.get_json("/v1/models")?;
+        Ok(parsed
+            .data
+            .into_iter()
+            .filter(|m| m.id != SYNTHETIC_DEFAULT_ID)
+            .collect())
+    }
+
+    /// loom-serve's inventory: prepared deployments, ready or not. There is no synthetic entry to
+    /// drop, and no autoload to guard against — loom reads never activate weights.
+    pub fn loom_models(&self) -> Result<Vec<LoomModelEntry>> {
+        Ok(self.get_json::<LoomModelsResponse>("/v1/models")?.data)
+    }
+
+    /// loom-serve's `/metrics`: one body for every model, told apart by label rather than by URL.
+    /// A timeout is a busy server, as on the router, not a broken endpoint.
+    pub fn loom_metrics(&self) -> Result<Scraped<String>> {
+        let url = format!("{}/metrics", self.base);
+        let resp = match self.http.get(&url).send() {
+            Ok(resp) => resp,
+            Err(e) if e.is_timeout() => return Ok(Scraped::TimedOut),
+            Err(e) => return Err(e).with_context(|| format!("GET {url}")),
+        };
+        let status = resp.status();
+        let body = resp.text().with_context(|| format!("reading body of {url}"))?;
+        if !status.is_success() {
+            bail!("{url} returned {status}: {}", body.trim());
+        }
+        Ok(Scraped::Ok(body))
+    }
+
+    /// A server-scoped JSON read; the body is decoded before the status is judged so an error
+    /// envelope reaches the message.
+    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = format!("{}{path}", self.base);
         let resp = self.http.get(&url).send().with_context(|| format!("GET {url}"))?;
         let status = resp.status();
         let body = resp.text().with_context(|| format!("reading body of {url}"))?;
         if !status.is_success() {
             bail!("{url} returned {status}: {body}");
         }
-        let parsed: ModelsResponse =
-            serde_json::from_str(&body).with_context(|| format!("decoding {url}"))?;
-        Ok(parsed
-            .data
-            .into_iter()
-            .filter(|m| m.id != SYNTHETIC_DEFAULT_ID)
-            .collect())
+        serde_json::from_str(&body).with_context(|| format!("decoding {url}"))
     }
 
     /// Prometheus exposition text for one model.
@@ -280,6 +321,7 @@ mod tests {
             name: "test".to_string(),
             url: format!("http://127.0.0.1:{port}"),
             timeout_ms: 5_000,
+            kind: crate::config::Backend::Llama,
         };
         (ServerClient::new(&cfg).expect("building the client"), handle)
     }
