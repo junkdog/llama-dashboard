@@ -128,7 +128,7 @@ mod tests {
             index,
             health: Ok(()),
             total_models: 9,
-            loading: 0,
+            pending: Vec::new(),
             models: ids
                 .iter()
                 .enumerate()

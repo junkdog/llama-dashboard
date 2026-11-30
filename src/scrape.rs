@@ -14,7 +14,7 @@ use crate::client::{Scraped, ServerClient};
 use crate::config::{Backend, ServerConfig};
 use crate::loom::{self, LoomSample};
 use crate::metrics::Sample;
-use crate::models::{LoomModelEntry, ModelEntry, Props, Slot, Status};
+use crate::models::{LoomModelEntry, ModelEntry, Phase, Props, Slot};
 
 /// Shared control surface for the scraper threads: pause, force-refresh, shutdown.
 #[derive(Default)]
@@ -69,10 +69,18 @@ pub struct ServerSnapshot {
     pub health: Result<(), String>,
     /// Every real id in the inventory (`DEFAULT` already dropped), loaded or not.
     pub total_models: usize,
-    /// Inventory entries in `loading`. Never scraped; counted so the GPU alarm can tell a model
-    /// being uploaded from a GPU that is busy with nothing.
-    pub loading: usize,
+    /// Models loading, sleeping, downloading or failed, in inventory order. Never scraped: each is
+    /// a status line, and the GPU alarm reads "something is loading" off it.
+    pub pending: Vec<PendingModel>,
     pub models: Vec<ModelScrape>,
+}
+
+/// An inventory entry in a transitional state, as the inventory reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingModel {
+    pub id: String,
+    pub phase: Phase,
+    pub n_ctx: Option<u64>,
 }
 
 /// One loaded model's scrape. `metrics` and `slots` are independently optional — a model can
@@ -137,7 +145,7 @@ fn scrape_loop(
                 index,
                 health: Err(format!("{e:#}")),
                 total_models: 0,
-                loading: 0,
+                pending: Vec::new(),
                 models: Vec::new(),
             });
             return;
@@ -178,7 +186,7 @@ fn poll_once(
             index,
             health: Err(format!("{e:#}")),
             total_models: 0,
-            loading: 0,
+            pending: Vec::new(),
             models: Vec::new(),
         };
     }
@@ -190,13 +198,19 @@ fn poll_once(
                 index,
                 health: Err(format!("{e:#}")),
                 total_models: 0,
-                loading: 0,
+                pending: Vec::new(),
                 models: Vec::new(),
             };
         }
     };
     let total_models = inventory.len();
-    let loading = inventory.iter().filter(|m| m.status.value == Status::Loading).count();
+    // Shown, never touched: a request to a sleeping child wakes it, and to an unloaded one loads it.
+    let pending: Vec<PendingModel> = inventory
+        .iter()
+        .filter_map(|m| {
+            Some(PendingModel { id: m.id.clone(), phase: m.phase()?, n_ctx: m.n_ctx() })
+        })
+        .collect();
 
     // Only loaded ids are touched. Scraping the rest would be pointless traffic at best, and the
     // whole autoload footgun at worst.
@@ -229,7 +243,7 @@ fn poll_once(
     // Drop entries for models that are no longer loaded, so the cache can't grow without bound.
     props_cache.retain(|(id, _)| models.iter().any(|m| &m.id == id));
 
-    ServerSnapshot { index, health: Ok(()), total_models, loading, models }
+    ServerSnapshot { index, health: Ok(()), total_models, pending, models }
 }
 
 fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
@@ -302,7 +316,7 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
         index,
         health: Err(format!("{e:#}")),
         total_models: 0,
-        loading: 0,
+        pending: Vec::new(),
         models: Vec::new(),
     };
     if let Err(e) = client.health() {
@@ -313,9 +327,16 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
         Err(e) => return down(e),
     };
     let total_models = inventory.len();
+    let pending: Vec<PendingModel> = inventory
+        .iter()
+        .filter_map(|m| {
+            let n_ctx = Some(m.context_length).filter(|n| *n > 0);
+            Some(PendingModel { id: m.id.clone(), phase: m.phase()?, n_ctx })
+        })
+        .collect();
     let ready: Vec<_> = inventory.into_iter().filter(LoomModelEntry::is_ready).collect();
     if ready.is_empty() {
-        return ServerSnapshot { index, health: Ok(()), total_models, loading: 0, models: Vec::new() };
+        return ServerSnapshot { index, health: Ok(()), total_models, pending, models: Vec::new() };
     }
 
     let read = client.loom_metrics();
@@ -351,5 +372,5 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
             }
         })
         .collect();
-    ServerSnapshot { index, health: Ok(()), total_models, loading: 0, models }
+    ServerSnapshot { index, health: Ok(()), total_models, pending, models }
 }

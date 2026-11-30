@@ -33,12 +33,50 @@ pub struct ModelEntry {
     /// `null` unless the model is loaded.
     #[serde(default)]
     pub meta: Option<ModelMeta>,
+    /// The section's context window, on every entry since b12858 — loaded or not. The only size
+    /// figure an entry that isn't loaded carries.
+    #[serde(default)]
+    pub context_length: Option<u64>,
+}
+
+impl ModelEntry {
+    /// The transitional state worth a status line, or `None` for `loaded` (which gets a pane) and
+    /// plain `unloaded` (which is only counted).
+    pub fn phase(&self) -> Option<Phase> {
+        let st = &self.status;
+        match st.value {
+            Status::Loading => Some(Phase::Loading),
+            Status::Sleeping => Some(Phase::Sleeping),
+            // `downloaded` is the instant between the last byte and the router's next reload.
+            Status::Downloading | Status::Downloaded => Some(Phase::Downloading),
+            Status::Failed => Some(Phase::Failed { exit_code: st.exit_code }),
+            // The router has no `failed` value of its own: a load that died is `unloaded` with
+            // `failed: true` and the child's exit code (llama.cpp `server-models.cpp`,
+            // `is_failed()`). A clean unload exits 0 and carries neither.
+            Status::Unloaded if st.failed || st.exit_code.is_some_and(|c| c != 0) => {
+                Some(Phase::Failed { exit_code: st.exit_code })
+            }
+            Status::Unloaded | Status::Loaded | Status::Unknown => None,
+        }
+    }
+
+    /// The context window, from the entry itself or else from the loaded meta.
+    pub fn n_ctx(&self) -> Option<u64> {
+        self.context_length
+            .or_else(|| self.meta.as_ref().map(|m| m.n_ctx))
+            .filter(|n| *n > 0)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelStatus {
     #[serde(default)]
     pub value: Status,
+    /// The child's exit status. Present with [`Self::failed`] on a load that died.
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -48,8 +86,12 @@ pub enum Status {
     Unloaded,
     Loading,
     Loaded,
+    /// Parked by `--sleep-idle-seconds`: the child is still running, and any request to it —
+    /// a `/slots` read included — wakes it. So it is never scraped.
     Sleeping,
     Downloading,
+    Downloaded,
+    /// Listed by the upstream docs; the router reports a failed load as `unloaded` + `failed`.
     Failed,
     /// Forward-compatibility: a state this build doesn't know about must not fail the whole
     /// inventory parse.
@@ -59,11 +101,21 @@ pub enum Status {
 
 impl Status {
     /// Only `loaded` ids may be scraped. Everything else is skipped so a poll can never touch —
-    /// and therefore never autoload — an unloaded model.
+    /// and therefore never autoload, or wake — a model that isn't serving.
     pub const fn is_loaded(self) -> bool {
         matches!(self, Status::Loaded)
     }
+}
 
+/// A model on its way in or out, shown as a status line rather than a pane. Never scraped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// llama-server `loading`, or a loom deployment `preparing`.
+    Loading,
+    Sleeping,
+    /// The router's `/v1/models` carries no download progress (it is only on `/models/sse`).
+    Downloading,
+    Failed { exit_code: Option<i64> },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -243,9 +295,6 @@ pub struct Props {
     pub endpoint_metrics: bool,
     #[serde(default = "yes")]
     pub endpoint_slots: bool,
-    /// Distinguishes resident-but-idle (`--sleep-idle-seconds`) from actively serving.
-    #[serde(default)]
-    pub is_sleeping: bool,
 }
 
 const fn yes() -> bool {
@@ -290,6 +339,16 @@ impl LoomModelEntry {
     /// The header's context figure. Loom reports no resident size or quantization per model.
     pub fn meta(&self) -> ModelMeta {
         ModelMeta { n_ctx: self.context_length, n_params: 0, size: 0, ftype: String::new() }
+    }
+
+    /// A deployment on its way in, or one whose lifecycle failed. `registered` (not prepared)
+    /// and `retiring` (on its way out) are neither serving nor using the GPU, so get no line.
+    pub fn phase(&self) -> Option<Phase> {
+        match self.loom.registration.as_str() {
+            "preparing" => Some(Phase::Loading),
+            "failed" | "release_failed" => Some(Phase::Failed { exit_code: None }),
+            _ => None,
+        }
     }
 }
 
@@ -440,6 +499,60 @@ mod tests {
         // An unrecognised state degrades to Unknown instead of failing the inventory.
         assert_eq!(r.data[2].status.value, Status::Unknown);
         assert!(!r.data[2].status.value.is_loaded());
+    }
+
+    /// The status shapes `server-models.cpp` (c060ca974) emits. `loaded`/`unloaded` and
+    /// `context_length` on unloaded entries are as read live at b12858; the rest are from source.
+    const TRANSITIONAL: &str = r#"{"data":[
+        {"id":"a","status":{"value":"loading","args":[]},"context_length":262144},
+        {"id":"b","status":{"value":"unloaded","args":[],"exit_code":1,"failed":true},"context_length":131072},
+        {"id":"c","status":{"value":"sleeping","args":[]},"context_length":32768,
+         "meta":{"n_ctx":32768,"size":1000,"ftype":"Q8_0"}},
+        {"id":"d","status":{"value":"downloading"}},
+        {"id":"e","status":{"value":"downloaded"}},
+        {"id":"f","status":{"value":"unloaded","args":[],"preset":"[f]\n"},"context_length":131072},
+        {"id":"g","status":{"value":"failed","exit_code":139}},
+        {"id":"h","status":{"value":"loaded"},"meta":{"n_ctx":4096,"size":1,"ftype":"Q8_0"}}
+    ]}"#;
+
+    #[test]
+    fn transitional_states_map_to_phases_and_a_clean_unload_is_not_one() {
+        let r: ModelsResponse = serde_json::from_str(TRANSITIONAL).unwrap();
+        let phases: Vec<Option<Phase>> = r.data.iter().map(ModelEntry::phase).collect();
+        assert_eq!(
+            phases,
+            vec![
+                Some(Phase::Loading),
+                // The router has no `failed` value: it is `unloaded` with the flag and the code.
+                Some(Phase::Failed { exit_code: Some(1) }),
+                Some(Phase::Sleeping),
+                Some(Phase::Downloading),
+                Some(Phase::Downloading),
+                None,
+                Some(Phase::Failed { exit_code: Some(139) }),
+                // Loaded gets a pane, not a status line.
+                None,
+            ]
+        );
+        assert_eq!(r.data[0].n_ctx(), Some(262_144), "context without loading the model");
+        assert_eq!(r.data[3].n_ctx(), None);
+        // A sleeping model is never polled: one request would wake it.
+        assert!(!r.data[2].status.value.is_loaded());
+    }
+
+    #[test]
+    fn loom_registrations_that_are_not_ready_get_a_phase_only_when_they_matter() {
+        let entry = |reg: &str| LoomModelEntry {
+            id: "m".into(),
+            context_length: 0,
+            loom: LoomRegistration { registration: reg.into() },
+        };
+        assert_eq!(entry("preparing").phase(), Some(Phase::Loading));
+        assert_eq!(entry("failed").phase(), Some(Phase::Failed { exit_code: None }));
+        assert_eq!(entry("release_failed").phase(), Some(Phase::Failed { exit_code: None }));
+        for quiet in ["ready", "registered", "retiring", ""] {
+            assert_eq!(entry(quiet).phase(), None, "{quiet}");
+        }
     }
 
     #[test]

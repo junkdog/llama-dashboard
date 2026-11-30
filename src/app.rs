@@ -9,7 +9,7 @@ use crate::gpu::GpuSample;
 use crate::client::Unloaded;
 use crate::loom::{self, LoomSample, Outcomes, Ttft, bucket_delta};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
-use crate::models::{ModelMeta, Props, Slot};
+use crate::models::{ModelMeta, Phase, Props, Slot};
 use crate::scrape::ServerSnapshot;
 use crate::trace::{Grid, Trace};
 use crate::unload::{PendingUnload, UnloadOutcome};
@@ -65,13 +65,29 @@ pub struct ServerState {
     /// Decides how a scrape is folded in, and whether its models may be unloaded at all.
     pub kind: Backend,
     pub health: Health,
+    /// When the current run of failed polls began; `None` while the dispatcher answers.
+    pub down_since: Option<Instant>,
     /// Every real id in the inventory, loaded or not — the `1/5` in the status chip.
     pub total_models: usize,
-    /// Inventory entries in `loading` on the last poll.
-    pub loading: usize,
+    /// Models loading, sleeping, downloading or failed on the last poll that answered.
+    pub pending: Vec<PendingState>,
+    /// The panes. Kept through a failed poll — see [`ModelState::mark_unreachable`].
     pub models: Vec<ModelState>,
+    /// The last build any of this dispatcher's models reported in `/props`. Kept after they
+    /// unload: the binary doesn't change under a running router.
+    pub build: Option<String>,
     /// GPU reads since this dispatcher's last completed poll; see [`STALE_READS`].
     reads_unseen: u32,
+}
+
+/// A model in a transitional state, and since when it has been in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingState {
+    pub id: String,
+    pub phase: Phase,
+    pub n_ctx: Option<u64>,
+    /// First poll that saw it in this phase. A dashboard started mid-load counts from there.
+    pub since: Instant,
 }
 
 /// What, if anything, is drawn over the body. Only ever one at a time; nothing nests.
@@ -281,16 +297,45 @@ impl App {
     /// Merge a completed poll into state, preserving per-model history across ticks.
     pub fn apply(&mut self, snap: ServerSnapshot) {
         let grid = self.grid;
+        let now = Instant::now();
         let Some(server) = self.servers.get_mut(snap.index) else {
             return;
         };
-        server.health = match snap.health {
-            Ok(()) => Health::Up,
-            Err(e) => Health::Down(e),
-        };
-        server.total_models = snap.total_models;
-        server.loading = snap.loading;
         server.reads_unseen = 0;
+        match snap.health {
+            Ok(()) => {
+                server.health = Health::Up;
+                server.down_since = None;
+            }
+            Err(e) => {
+                // A failed poll carries no inventory, which is not the same as an empty one. One
+                // timed-out `/health` used to rebuild the model list from nothing and throw away
+                // every trace and held reading with it. Keep the panes, dimmed, until a poll that
+                // answers reconciles them: an unload is in its inventory, and a restart trips the
+                // counter-reset guard on its first read.
+                if !matches!(server.health, Health::Down(_)) {
+                    server.down_since = Some(now);
+                }
+                server.health = Health::Down(e);
+                for m in &mut server.models {
+                    m.mark_unreachable();
+                }
+                return;
+            }
+        }
+        server.total_models = snap.total_models;
+        server.pending = snap
+            .pending
+            .into_iter()
+            .map(|p| {
+                let since = server
+                    .pending
+                    .iter()
+                    .find(|o| o.id == p.id && o.phase == p.phase)
+                    .map_or(now, |o| o.since);
+                PendingState { id: p.id, phase: p.phase, n_ctx: p.n_ctx, since }
+            })
+            .collect();
 
         let mut carried: Vec<ModelState> = Vec::new();
         for scrape in snap.models {
@@ -325,17 +370,42 @@ impl App {
             carried.push(state);
         }
         server.models = carried;
-    }
-
-    /// The build string, taken from whichever model has reported `/props`. Uniform in practice —
-    /// both dispatchers run the same binary.
-    pub fn build_info(&self) -> Option<&str> {
-        self.servers
+        if let Some(build) = server
+            .models
             .iter()
-            .flat_map(|s| &s.models)
             .filter_map(|m| m.props.as_ref())
             .map(|p| p.build_info.as_str())
             .find(|b| !b.is_empty())
+        {
+            server.build = Some(build.to_string());
+        }
+    }
+
+    /// The build for the title: only when every llama-server dispatcher has reported one and they
+    /// all agree. The dispatchers run separate toolboxes that drift apart on an upgrade, and one
+    /// that hasn't reported can't be vouched for. Loom has no build to report, so it is left out.
+    pub fn common_build(&self) -> Option<&str> {
+        let mut builds =
+            self.servers.iter().filter(|s| s.kind == Backend::Llama).map(|s| s.build.as_deref());
+        let first = builds.next()??;
+        builds.all(|b| b == Some(first)).then_some(first)
+    }
+
+    /// The build for one dispatcher's chip, when the title can't speak for it. The release tag
+    /// alone (`b12858`) unless another dispatcher runs the same tag from a different commit.
+    pub fn chip_build<'a>(&'a self, server: &'a ServerState) -> Option<&'a str> {
+        if self.common_build().is_some() {
+            return None;
+        }
+        let tag = |b: &'_ str| -> usize { b.find('-').unwrap_or(b.len()) };
+        let full = server.build.as_deref()?;
+        let short = &full[..tag(full)];
+        let ambiguous = self
+            .servers
+            .iter()
+            .filter_map(|s| s.build.as_deref())
+            .any(|b| b != full && &b[..tag(b)] == short);
+        Some(if ambiguous { full } else { short })
     }
 
     pub fn max_scroll(&self) -> u16 {
@@ -372,11 +442,14 @@ impl App {
     /// Loom models are never offered. Loom has no unload that only frees: deactivating weights
     /// needs elastic pool backing (the cards recommend fixed, which refuses), and `unregister`
     /// removes the deployment until something re-registers it — a different, irreversible act.
+    ///
+    /// Nor are the panes kept on an unreachable dispatcher: they are what it last reported, not
+    /// what it has loaded now.
     pub fn unload_targets(&self) -> Vec<UnloadTarget<'_>> {
         self.servers
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.kind == Backend::Llama)
+            .filter(|(_, s)| s.kind == Backend::Llama && s.health == Health::Up)
             .flat_map(|(server, s)| {
                 s.models.iter().map(move |model| UnloadTarget {
                     server,
@@ -390,8 +463,14 @@ impl App {
     /// `u`. An empty modal is worse than no modal, so with nothing loaded this says so instead.
     pub fn open_picker(&mut self) {
         if self.unload_targets().is_empty() {
-            let loom_only = self.servers.iter().any(|s| !s.models.is_empty());
-            let text = if loom_only {
+            let shown = |kind: Backend, up: bool| {
+                self.servers
+                    .iter()
+                    .any(|s| s.kind == kind && (s.health == Health::Up) == up && !s.models.is_empty())
+            };
+            let text = if shown(Backend::Llama, false) {
+                "nothing unloadable is loaded — the dispatcher is unreachable"
+            } else if shown(Backend::Loom, true) {
                 "nothing unloadable is loaded — loom models are read-only here"
             } else {
                 "nothing is loaded"
@@ -506,9 +585,11 @@ impl ServerState {
             host_label: cfg.host_label(),
             kind: cfg.kind,
             health: Health::Unknown,
+            down_since: None,
             total_models: 0,
-            loading: 0,
+            pending: Vec::new(),
             models: Vec::new(),
+            build: None,
             reads_unseen: 0,
         }
     }
@@ -518,7 +599,7 @@ impl ServerState {
     fn is_quiet(&self) -> bool {
         self.health != Health::Unknown
             && self.reads_unseen <= STALE_READS
-            && self.loading == 0
+            && !self.pending.iter().any(|p| p.phase == Phase::Loading)
             && self.models.iter().all(|m| !m.processing && !m.stalled)
     }
 
@@ -552,6 +633,18 @@ impl ModelState {
             processing: false,
             loom: None,
         }
+    }
+
+    /// The dispatcher stopped answering. Everything measured stays — the traces, the held
+    /// readings, the baselines the next read diffs against — but nothing is live any more: the
+    /// activity mark goes dark, the rate rows fall back to their held figures, and the per-slot
+    /// rates go. The slots are left as last read, and drawn dimmed with the rest of the pane.
+    fn mark_unreachable(&mut self) {
+        self.processing = false;
+        self.stalled = false;
+        self.live_decode_tps = None;
+        self.live_prefill_tps = None;
+        self.slot_decode.clear();
     }
 
     /// A processing slot's own decode rate, once it has been seen generating. Held through reads
@@ -851,11 +944,6 @@ impl ModelState {
         self.meta.as_ref().map(|m| m.n_ctx).filter(|n| *n > 0)
     }
 
-    /// Resident but parked by `--sleep-idle-seconds`, as opposed to resident and serving.
-    pub fn is_sleeping(&self) -> bool {
-        self.props.as_ref().is_some_and(|p| p.is_sleeping)
-    }
-
     /// Whether any slot is running speculative decoding.
     pub fn is_speculative(&self) -> bool {
         self.slots.iter().any(|s| s.speculative)
@@ -967,7 +1055,7 @@ fn measure(spans: &[Span], processing: bool) -> (Option<f64>, Option<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scrape::ModelScrape;
+    use crate::scrape::{ModelScrape, PendingModel};
     use crate::unload::UnloadOutcome;
     use std::time::Duration;
 
@@ -1034,7 +1122,7 @@ mod tests {
                 index: 0,
                 health: Ok(()),
                 total_models: 5,
-                loading: 0,
+                pending: Vec::new(),
                 models: vec![ModelScrape {
                     id: "m".to_string(),
                     at: self.base + Duration::from_secs(self.n),
@@ -1066,7 +1154,7 @@ mod tests {
                 index,
                 health: Ok(()),
                 total_models: 1,
-                loading: 0,
+                pending: Vec::new(),
                 models: vec![ModelScrape {
                     id: "inkling".to_string(),
                     at: self.base + Duration::from_secs(self.n),
@@ -1631,7 +1719,7 @@ mod tests {
         assert_eq!(t.app.servers[0].loaded_count(), 1);
         assert_eq!(t.app.servers[0].health, Health::Up);
 
-        t.app.apply(ServerSnapshot { index: 0, health: Ok(()), total_models: 5, loading: 0, models: Vec::new() });
+        t.app.apply(ServerSnapshot { index: 0, health: Ok(()), total_models: 5, pending: Vec::new(), models: Vec::new() });
         assert_eq!(t.app.servers[0].loaded_count(), 0);
         assert_eq!(t.app.servers[0].total_models, 5);
 
@@ -1639,10 +1727,128 @@ mod tests {
             index: 0,
             health: Err("connection refused".to_string()),
             total_models: 0,
-            loading: 0,
+            pending: Vec::new(),
             models: Vec::new(),
         });
         assert!(matches!(t.app.servers[0].health, Health::Down(_)));
+    }
+
+    fn down(index: usize) -> ServerSnapshot {
+        ServerSnapshot {
+            index,
+            health: Err("operation timed out".to_string()),
+            total_models: 0,
+            pending: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_failed_poll_keeps_the_panes_and_their_history() {
+        let mut t = Ticker::new();
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 0, 16)]);
+        t.tick(Some(sample(100.0, 2.0)), vec![busy(0, 30, 16)]);
+        let history = t.model().decode_history().clone();
+        assert_eq!(t.model().live_decode_tps, Some(30.0));
+
+        // One `/health` timeout used to rebuild the list from an empty inventory.
+        t.app.apply(down(0));
+        let s = &t.app.servers[0];
+        assert!(matches!(s.health, Health::Down(_)));
+        assert_eq!(s.loaded_count(), 1, "the pane survives");
+        assert_eq!(s.total_models, 5, "and so does the inventory count");
+        let since = s.down_since.expect("the outage is timed");
+        let m = t.model();
+        assert_eq!(m.decode_history(), &history, "the trace survives");
+        assert_eq!(m.held.decode_tps, Some(50.0), "the held reading survives");
+        // Nothing about it is live any more.
+        assert!(!m.processing && m.live_decode_tps.is_none());
+
+        t.app.apply(down(0));
+        assert_eq!(t.app.servers[0].down_since, Some(since), "timed from the first failure");
+
+        // It answers again: the baseline from before the outage is still there, so the first
+        // read rates the request across it — 60 tokens over the 2 s since the last read landed.
+        t.n += 1;
+        t.tick(Some(sample(100.0, 2.0)), vec![busy(0, 90, 16)]);
+        let s = &t.app.servers[0];
+        assert_eq!(s.health, Health::Up);
+        assert_eq!(s.down_since, None);
+        assert_eq!(t.model().live_decode_tps, Some(30.0));
+    }
+
+    #[test]
+    fn the_next_inventory_that_answers_reconciles_the_kept_panes() {
+        let mut t = Ticker::new();
+        t.tick(Some(sample(0.0, 0.0)), vec![busy(0, 0, 16)]);
+        t.app.apply(down(0));
+        assert!(t.app.unload_targets().is_empty(), "a kept pane is not something to unload");
+        t.app.open_picker();
+        assert!(t.app.notice.as_ref().unwrap().text.contains("unreachable"));
+        // Unloaded while it was unreachable: gone on the first poll that can say so.
+        t.app.apply(snapshot(0, &[]));
+        assert_eq!(t.app.servers[0].loaded_count(), 0);
+    }
+
+    #[test]
+    fn a_pending_model_keeps_its_first_sighting_until_its_phase_changes() {
+        let mut app = App::new(&Config::default());
+        let with = |phase| {
+            let mut snap = snapshot(0, &[]);
+            snap.pending = vec![PendingModel { id: "big".into(), phase, n_ctx: Some(262_144) }];
+            snap
+        };
+        app.apply(with(Phase::Loading));
+        let first = app.servers[0].pending[0].since;
+        app.apply(with(Phase::Loading));
+        assert_eq!(app.servers[0].pending[0].since, first, "still the same load");
+        std::thread::sleep(Duration::from_millis(2));
+        app.apply(with(Phase::Failed { exit_code: Some(1) }));
+        assert!(app.servers[0].pending[0].since > first, "a new state starts its own clock");
+        // Loaded: it leaves the pending list and gets a pane instead.
+        app.apply(snapshot(0, &["big"]));
+        assert!(app.servers[0].pending.is_empty());
+        assert_eq!(app.servers[0].loaded_count(), 1);
+    }
+
+    fn with_build(index: usize, build: &str) -> ServerSnapshot {
+        let mut snap = snapshot(index, &["m"]);
+        snap.models[0].props = Some(Props {
+            total_slots: 1,
+            model_ftype: String::new(),
+            build_info: build.to_string(),
+            endpoint_metrics: true,
+            endpoint_slots: true,
+        });
+        snap
+    }
+
+    #[test]
+    fn the_title_build_needs_every_llama_dispatcher_to_agree() {
+        let mut app = App::new(&Config::default());
+        app.apply(with_build(0, "b12858-bf062c601"));
+        // vulkan hasn't reported: rocm's build can't be claimed for it.
+        assert_eq!(app.common_build(), None);
+        assert_eq!(app.chip_build(&app.servers[0]), Some("b12858"));
+        assert_eq!(app.chip_build(&app.servers[1]), None);
+
+        app.apply(with_build(1, "b12858-bf062c601"));
+        assert_eq!(app.common_build(), Some("b12858-bf062c601"), "loom has no build to disagree");
+        assert!(app.servers.iter().all(|s| app.chip_build(s).is_none()));
+
+        // vulkan upgraded: each chip carries its own.
+        app.apply(with_build(1, "b13001-0123abc"));
+        assert_eq!(app.common_build(), None);
+        assert_eq!(app.chip_build(&app.servers[0]), Some("b12858"));
+        assert_eq!(app.chip_build(&app.servers[1]), Some("b13001"));
+
+        // Same tag, different commits: the tag alone wouldn't tell them apart.
+        app.apply(with_build(1, "b12858-0123abc"));
+        assert_eq!(app.chip_build(&app.servers[1]), Some("b12858-0123abc"));
+
+        // The build outlives the model that reported it.
+        app.apply(snapshot(1, &[]));
+        assert_eq!(app.servers[1].build.as_deref(), Some("b12858-0123abc"));
     }
 
     #[test]
@@ -1696,7 +1902,7 @@ mod tests {
             index: 99,
             health: Ok(()),
             total_models: 1,
-            loading: 0,
+            pending: Vec::new(),
             models: vec![ModelScrape {
                 id: "m".to_string(),
                 at: Instant::now(),
@@ -1721,7 +1927,7 @@ mod tests {
             index,
             health: Ok(()),
             total_models: 9,
-            loading: 0,
+            pending: Vec::new(),
             models: ids
                 .iter()
                 .map(|id| ModelScrape {
@@ -1907,7 +2113,7 @@ mod tests {
 
         let mut app = quiet_app();
         let mut snap = snapshot(0, &[]);
-        snap.loading = 1;
+        snap.pending = vec![PendingModel { id: "big".into(), phase: Phase::Loading, n_ctx: None }];
         app.apply(snap);
         feed(&mut app, t0, 0..20, 100, false);
         assert_eq!(alarm(&app), None, "a model being loaded explains the GPU");

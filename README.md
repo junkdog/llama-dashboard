@@ -117,6 +117,32 @@ Under the dispatcher chips, when an amdgpu card is readable, one GPU line for th
   a standalone probe or any other GPU client looks exactly the same from here. A real decode
   pegs the GPU at 100 % / 2900 MHz too, which is why the gate matters.
 
+Each chip is a dispatcher: health, address, loaded/total models. The llama-server build is in the
+title when every dispatcher reports the same one. When they differ, or one hasn't reported yet
+(a build is known once one of its models has loaded), each chip carries its own (`b12858`).
+
+Models that are neither loaded nor plainly unloaded get one line each under their dispatcher's
+panes. They are never scraped:
+
+```
+│ ▏rocm · qwen3.8-27B-UD-Q8_K_XL  loading 12s                                     256K ctx │
+│ ▏vulkan · humanizer-12b-Q8_0  failed (exit 1)                                   256K ctx │
+│ ▏vulkan · MiniCPM5-2B-Q8_0  sleeping                                            128K ctx │
+```
+
+- **loading** (yellow), timed from when the dashboard first saw it. On a `--models-max 1`
+  dispatcher this is every role switch. A loom deployment `preparing` reads the same.
+- **failed** (red), with the child's exit code. The router reports a dead load as `unloaded` with
+  `failed: true`, and it stays that way until the model next loads, so the line does too.
+- **sleeping** (dimmed): parked by `--sleep-idle-seconds`. Not polled, because any request wakes
+  it.
+- **downloading**, timed like loading. The router's inventory carries no progress for it.
+
+A dispatcher that stops answering keeps its panes: `unreachable · 12s` and the error, with the
+panes underneath dimmed as the last thing it reported, traces and held readings included. The
+first poll that answers reconciles them, and a restarted child is caught by the counter-reset
+guard as usual.
+
 Then per loaded model, on every configured dispatcher:
 
 - **decode / prefill tok/s** — measured live from `/slots` while a request is in flight, and from

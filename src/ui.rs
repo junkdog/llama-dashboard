@@ -15,9 +15,9 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    App, GpuState, Health, LoomState, ModelState, NoticeKind, Overlay, ServerState,
+    App, GpuState, Health, LoomState, ModelState, NoticeKind, Overlay, PendingState, ServerState,
 };
-use crate::models::Slot;
+use crate::models::{Phase, Slot};
 use crate::theme;
 
 /// Ramp used for both sparklines and bar fills.
@@ -55,7 +55,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             Line::from(" q quit · jk scroll · p pause · r refresh · u unload · ? help ")
                 .style(theme::dim()),
         );
-    if let Some(build) = app.build_info() {
+    if let Some(build) = app.common_build() {
         block = block.title_top(Line::from(format!(" {build} ")).right_aligned().style(theme::dim()));
     }
     let inner = block.inner(area);
@@ -121,6 +121,10 @@ fn chip_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             format!(" {}/{}", server.loaded_count(), server.total_models),
             theme::value(),
         ));
+        // Only when the title can't speak for every dispatcher at once.
+        if let Some(build) = app.chip_build(server) {
+            spans.push(Span::styled(format!(" {build}"), theme::dim()));
+        }
     }
     if app.paused {
         spans.push(Span::raw("   "));
@@ -247,27 +251,85 @@ fn body_lines(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 fn server_lines(server: &ServerState, width: u16, out: &mut Vec<Line<'static>>) {
+    let empty = server.models.is_empty() && server.pending.is_empty();
     match &server.health {
         Health::Unknown => out.push(status_line(server, "connecting…", theme::dim())),
         Health::Down(err) => {
-            out.push(status_line(server, "unreachable", Style::default().fg(theme::RED)));
+            let note = server.down_since.map_or_else(
+                || "unreachable".to_string(),
+                |since| format!("unreachable · {}", fmt_age(since.elapsed().as_secs_f64())),
+            );
+            out.push(status_line(server, &note, Style::default().fg(theme::RED)));
             out.push(Line::from(Span::styled(
                 format!("{INDENT}{}", elide_middle(err, width.saturating_sub(2) as usize)),
                 theme::dim(),
             )));
-        }
-        Health::Up if server.models.is_empty() => {
-            out.push(status_line(server, "(nothing loaded)", theme::dim()));
-        }
-        Health::Up => {
-            for (i, model) in server.models.iter().enumerate() {
-                if i > 0 {
-                    out.push(Line::default());
+            if !empty {
+                // What it last reported, kept so one timeout doesn't cost the history. Drawn
+                // dimmed throughout: none of it is a current reading.
+                let from = out.len();
+                out.push(Line::default());
+                server_body(server, width, out);
+                for line in &mut out[from..] {
+                    for span in &mut line.spans {
+                        span.style = theme::dim();
+                    }
                 }
-                model_lines(server, model, width, out);
             }
         }
+        Health::Up if empty => {
+            out.push(status_line(server, "(nothing loaded)", theme::dim()));
+        }
+        Health::Up => server_body(server, width, out),
     }
+}
+
+/// The panes, then one status line per model on its way in or out.
+fn server_body(server: &ServerState, width: u16, out: &mut Vec<Line<'static>>) {
+    for (i, model) in server.models.iter().enumerate() {
+        if i > 0 {
+            out.push(Line::default());
+        }
+        model_lines(server, model, width, out);
+    }
+    if !server.models.is_empty() && !server.pending.is_empty() {
+        out.push(Line::default());
+    }
+    out.extend(server.pending.iter().map(|p| pending_line(server, p, width as usize)));
+}
+
+/// `▏rocm · qwen3.8-27B-UD-Q8_K_XL  loading 12s                                 256K ctx`
+///
+/// A model that isn't serving gets one line, not a pane: it is never scraped, so there is nothing
+/// to draw a trace from. The age is since the dashboard first saw that state, and only where the
+/// state is a wait — a failure or a sleep doesn't get more interesting with time.
+fn pending_line(server: &ServerState, p: &PendingState, w: usize) -> Line<'static> {
+    let age = || fmt_age(p.since.elapsed().as_secs_f64());
+    let (note, style) = match p.phase {
+        Phase::Loading => (format!("loading {}", age()), Style::default().fg(theme::YELLOW)),
+        Phase::Downloading => (format!("downloading {}", age()), Style::default().fg(theme::AQUA)),
+        Phase::Sleeping => ("sleeping".to_string(), theme::dim()),
+        Phase::Failed { exit_code: Some(c) } => {
+            (format!("failed (exit {c})"), Style::default().fg(theme::RED))
+        }
+        Phase::Failed { exit_code: None } => ("failed".to_string(), Style::default().fg(theme::RED)),
+    };
+    let name = if p.phase == Phase::Sleeping { theme::dim() } else { theme::model_name() };
+    let mut spans = vec![
+        Span::styled("▏", theme::border()),
+        Span::styled(server.name.clone(), theme::header()),
+        Span::styled(" · ", theme::dim()),
+        Span::styled(p.id.clone(), name),
+        Span::styled(format!("  {note}"), style),
+    ];
+    if let Some(n_ctx) = p.n_ctx {
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let right = format!("{} ctx", fmt_count(n_ctx));
+        let pad = w.saturating_sub(used + right.chars().count()).max(1);
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(right, theme::dim()));
+    }
+    Line::from(spans)
 }
 
 fn status_line(server: &ServerState, note: &str, style: Style) -> Line<'static> {
@@ -359,7 +421,7 @@ fn model_lines(
     }
 }
 
-/// `▏rocm · <id>  Q8_0  sleeping           36.4 GiB · peak 36K/256K ctx`
+/// `▏rocm · <id>  Q8_0  ⋯                 36.4 GiB · peak 36K/256K ctx`
 fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'static> {
     // Activity marker: lit while the last interval actually decoded tokens.
     let activity = if model.is_idle() {
@@ -378,10 +440,6 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
     if let Some(ftype) = model.ftype() {
         spans.push(Span::styled(format!("  {ftype}"), theme::dim()));
         used += 2 + ftype.chars().count();
-    }
-    if model.is_sleeping() {
-        spans.push(Span::styled("  sleeping", Style::default().fg(theme::YELLOW)));
-        used += 10;
     }
     // Loom admission closed: what is in flight finishes, anything new is turned away.
     if model.loom.as_ref().is_some_and(|l| l.cur.is_draining()) {
@@ -1097,7 +1155,7 @@ mod tests {
                 index: 0,
                 health: Ok(()),
                 total_models: 5,
-                loading: 0,
+                pending: Vec::new(),
                 models: vec![ModelScrape {
                     id: "qwen3.6-35B-A3B-UD-Q8_K_XL".to_string(),
                     at: base + Duration::from_secs(u64::from(tick) + 1),
@@ -1124,7 +1182,6 @@ mod tests {
                         build_info: "b10327-69bf64379".to_string(),
                         endpoint_metrics: true,
                         endpoint_slots: true,
-                        is_sleeping: false,
                     }),
                     loom: None,
                     error: None,
@@ -1133,7 +1190,7 @@ mod tests {
             });
         }
         // Second dispatcher up with nothing resident.
-        app.apply(ServerSnapshot { index: 1, health: Ok(()), total_models: 22, loading: 0, models: Vec::new() });
+        app.apply(ServerSnapshot { index: 1, health: Ok(()), total_models: 22, pending: Vec::new(), models: Vec::new() });
         app
     }
 
@@ -1160,7 +1217,10 @@ mod tests {
         println!("\n{out}\n");
         assert!(out.contains("llama-dashboard"));
         assert!(out.contains("qwen3.6-35B-A3B-UD-Q8_K_XL"));
-        assert!(out.contains("b10327-69bf64379"), "build info in the title");
+        // vulkan has reported no build, so rocm's goes on rocm's chip and not in the title.
+        let chips = out.lines().nth(1).unwrap();
+        assert!(chips.contains("rocm :11435 1/5 b10327"), "{chips}");
+        assert!(!out.lines().next().unwrap().contains("b10327"), "not claimed for every dispatcher");
         assert!(out.contains("decode") && out.contains("prefill"));
         assert!(out.contains("(nothing loaded)"), "idle dispatcher is called out");
         assert!(out.contains("tok/dec"));
@@ -1190,7 +1250,7 @@ mod tests {
                 index: 1,
                 health: Ok(()),
                 total_models: 22,
-                loading: 0,
+                pending: Vec::new(),
                 models: vec![ModelScrape {
                     id: "MiniCPM5-2B-Q8_0".to_string(),
                     at: base + Duration::from_secs(u64::from(tick) + 1),
@@ -1270,7 +1330,7 @@ mod tests {
                 index: 1,
                 health: Ok(()),
                 total_models: 22,
-                loading: 0,
+                pending: Vec::new(),
                 models: vec![ModelScrape {
                     id: "m".to_string(),
                     at: base + Duration::from_secs(u64::from(tick) + 1),
@@ -1325,7 +1385,7 @@ mod tests {
                 index: 2,
                 health: Ok(()),
                 total_models: 1,
-                loading: 0,
+                pending: Vec::new(),
                 models: vec![ModelScrape {
                     id: "thinkingmachines/Inkling-2-Mini".to_string(),
                     at: base + Duration::from_secs(u64::from(tick) + 1),
@@ -1447,7 +1507,7 @@ mod tests {
             health: Err("error sending request for url (http://127.0.0.1:11435/health):                          tcp connect error: Connection refused (os error 111)"
                 .to_string()),
             total_models: 0,
-            loading: 0,
+            pending: Vec::new(),
             models: Vec::new(),
         });
         let out = draw(&mut app, 78, 14);
@@ -1501,7 +1561,7 @@ mod tests {
             index: 1,
             health: Ok(()),
             total_models: 22,
-            loading: 0,
+            pending: Vec::new(),
             models: vec![ModelScrape {
                 id: "LFM2.5-2.6B-Q8_0".to_string(),
                 at: Instant::now(),
@@ -1515,6 +1575,81 @@ mod tests {
             }],
         });
         app
+    }
+
+    #[test]
+    fn models_on_their_way_in_or_out_get_one_line_each() {
+        use crate::scrape::PendingModel;
+        let mut app = populated_app();
+        let pending = |id: &str, phase, n_ctx| PendingModel { id: id.into(), phase, n_ctx };
+        // rocm mid role switch (`--models-max 1`): the old model gone, the next one loading.
+        let mut snap = ServerSnapshot {
+            index: 0,
+            health: Ok(()),
+            total_models: 5,
+            pending: vec![pending("qwen3.8-27B-UD-Q8_K_XL", Phase::Loading, Some(262_144))],
+            models: Vec::new(),
+        };
+        let first = draw(&mut app, 96, 40);
+        app.apply(snap);
+        // vulkan: nothing loaded, but a failure and a sleeper that the count alone would hide.
+        snap = ServerSnapshot {
+            index: 1,
+            health: Ok(()),
+            total_models: 22,
+            pending: vec![
+                pending("humanizer-12b-Q8_0", Phase::Failed { exit_code: Some(1) }, Some(262_144)),
+                pending("MiniCPM5-2B-Q8_0", Phase::Sleeping, Some(131_072)),
+                pending("fresh-pull", Phase::Downloading, None),
+            ],
+            models: Vec::new(),
+        };
+        app.apply(snap);
+        let out = draw(&mut app, 96, 40);
+        println!("\n{out}\n");
+        assert!(first.contains("(nothing loaded)"));
+        let line = |id: &str| out.lines().find(|l| l.contains(id)).unwrap_or_else(|| panic!("{id}:\n{out}"));
+        assert!(line("qwen3.8-27B").contains("rocm · qwen3.8-27B-UD-Q8_K_XL  loading 0s"));
+        assert!(line("qwen3.8-27B").trim_end_matches('│').trim_end().ends_with("256K ctx"));
+        assert!(line("humanizer").contains("humanizer-12b-Q8_0  failed (exit 1)"));
+        assert!(line("MiniCPM5").contains("MiniCPM5-2B-Q8_0  sleeping"));
+        assert!(line("fresh-pull").contains("fresh-pull  downloading 0s"));
+        assert!(!line("fresh-pull").contains("ctx"), "no window known, none shown");
+        // A dispatcher with only pending models is not "nothing loaded".
+        assert!(!out.contains("(nothing loaded)"), "{out}");
+    }
+
+    #[test]
+    fn an_unreachable_dispatcher_keeps_its_panes_dimmed_under_the_outage() {
+        let mut app = populated_app();
+        app.apply(ServerSnapshot {
+            index: 0,
+            health: Err("operation timed out".to_string()),
+            total_models: 0,
+            pending: Vec::new(),
+            models: Vec::new(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(96, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let out = draw(&mut app, 96, 30);
+        println!("\n{out}\n");
+        assert!(out.contains("rocm · unreachable · 0s"), "{out}");
+        assert!(out.contains("operation timed out"));
+        // The pane and its readings are still there, as the last thing it reported.
+        assert!(out.contains("qwen3.6-35B-A3B-UD-Q8_K_XL"));
+        assert!(out.contains("decode") && out.contains("tok/dec"));
+        // A per-slot rate is a live figure, and nothing here is live.
+        let slot = out.lines().find(|l| l.contains("slot 0")).unwrap();
+        assert!(!slot.contains("tok/s"), "{slot}");
+        // All of it dimmed: find the model id's cell and check its color.
+        let buf = terminal.backend().buffer();
+        let (x, y) = (0..buf.area.height)
+            .find_map(|y| {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                row.find("qwen3.6").map(|i| (row[..i].chars().count() as u16, y))
+            })
+            .unwrap();
+        assert_eq!(buf[(x, y)].style().fg, theme::dim().fg);
     }
 
     #[test]
@@ -1578,7 +1713,7 @@ mod tests {
                     index: i,
                     health: Ok(()),
                     total_models: 1,
-                    loading: 0,
+                    pending: Vec::new(),
                     models: Vec::new(),
                 });
             }
