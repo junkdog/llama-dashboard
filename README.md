@@ -17,13 +17,13 @@ There is no way to *load* one, by design, and loom models are never written to a
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                   │
 │   MTP       69.9%  pos 79 61  tok/dec 2.41                                       │
 │   slots ▓░░░ 1/4   queue 0   avg busy/dec 1.04                                   │
-│   slot 1 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  387 / 262144   cache 0%   gen 41%       │
+│   slot 1 ░░░░░░░░░░░░░░░░░░░░░░░  387 / 262144   cache 0%   gen 41%   20.9 tok/s │
 │ ──────────────────────────────────────────────────────────────────────────────── │
 │ ▏vulkan · LFM2.5-2.6B-Q8_0                                     2.7 GiB · 64K ctx │
 │   decode                             ╌█▇███████████   45.8 tok/s                 │
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                  │
 │   slots ▓░ 1/2   queue 0   avg busy/dec 1.00                                     │
-│   slot 1 ███████████░░░░░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 214      │
+│   slot 1 ███████░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 214   45.8 tok/s │
 └ q quit · jk scroll · p pause · r refresh · u unload · ? help ────────────────────┘
 ```
 
@@ -143,6 +143,12 @@ Then per loaded model, on every configured dispatcher:
 - **context fill / cache / progress** for the slot that is actually processing. `gen 41%` is
   progress against the request's `max_tokens`; a request without one (most chat clients) shows
   the tokens generated so far instead, `gen 214`.
+- **per-slot decode tok/s** at the end of each slot line, once that slot is generating. With
+  several slots busy the decode row is their sum, which hides one being starved by a prefill
+  beside it. The slot line shows it. The same rules as the aggregate apply: no reading until the
+  slot has been processing at two consecutive reads, and a read where a generating slot's counter
+  stood still holds. The token that ends the wait is rated over the whole of it, so a starved slot
+  reads the 0.5 tok/s it actually got instead of keeping its old figure.
 
 Reading conventions:
 
@@ -162,17 +168,30 @@ and the pane says so:
 │ ▏loom · thinkingmachines/Inkling-2-Mini                                             32K ctx  │
 │   decode                                              ▁▁▁▁▁▁▁▆█████████████   30.0 tok/s  │
 │   prefill                                             ▁▆█▇█▇▁▁▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s  │
-│   busy  99%   ttft 284ms                                                                  │
-│   rows ▓░░░ 1/4  decode 1 · prefill 0   queue 0   kv 21K/32K                              │
+│   busy  99%   ttft p50 280ms p95 1.2s   failed 1                                          │
+│   rows ▓░░░ 1/4  decode 1 · prefill 0 · oldest 9s   queue 1 (3s)   kv 21K/32K             │
 ```
 
 - **busy** — share of wall-clock the model spent executing (`model_duration`) over the last 5 s.
   llama-server has no equivalent.
-- **ttft** — server-side time to first output, from the `first_output_seconds` histogram, for the
-  requests that got there in the last interval that saw any.
+- **ttft p50 / p95** — server-side time to first output, interpolated from the deltas of the
+  `first_output_seconds` histogram buckets over the last 5 minutes. When the window has no first
+  outputs it holds the last reading in parentheses. At startup it shows the deployment's whole
+  history the same way. The buckets go 1, 2.5, 5 per decade, so the figures are only that sharp.
+  **On a non-streaming request, "first output" is the whole request.** Loom records it when the
+  carrier accepts output, and a non-streaming response goes out in one piece at the end (live,
+  2026-11-30: two 400-token non-streaming requests landed in the 25–50 s bucket and a streaming
+  one under 1 s). A mixed workload's p95 is mostly the non-streaming requests' duration.
+- **failed / rejected / cancelled** — request outcomes counted from the dashboard's first read
+  (and from zero again on a re-registration), shown only once non-zero. Failed and rejected are
+  red. Cancelled is yellow, because it is usually a client hanging up.
+- **draining** in the header — `admission_open` is 0: in-flight requests finish, new ones are
+  turned away.
 - **draft** — speculative acceptance; shown only once the deployment has drafted.
 - **rows / queue / kv** — loom's rows are llama's slots under another name; `kv` is the token pool,
-  which between requests is mostly prefix cache.
+  which between requests is mostly prefix cache. `oldest 9s` is the age of the oldest request in
+  flight, counting its time in the queue. `queue 1 (3s)` is how long the oldest queued one has
+  waited, because a queue of 1 for 0.2 s and one for 40 s are different situations.
 - No unload. The picker never lists loom models, and the unloader refuses one if asked: loom has no
   "unload that only frees" — deactivating weights needs elastic pool backing, which the cards
   advise against, and `unregister` deletes the deployment until something re-registers it.

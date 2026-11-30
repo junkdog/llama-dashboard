@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Backend, Config, ServerConfig};
 use crate::gpu::GpuSample;
 use crate::client::Unloaded;
-use crate::loom::{self, LoomSample};
+use crate::loom::{self, LoomSample, Outcomes, Ttft, bucket_delta};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
 use crate::models::{ModelMeta, Props, Slot};
 use crate::scrape::ServerSnapshot;
@@ -177,6 +177,9 @@ pub struct ModelState {
     /// flight to land. The batch is rated over this plus the current interval, so it is credited
     /// to the span it was actually computed over instead of to the read that happened to see it.
     prefill_pending_secs: f64,
+    /// Each processing slot's own decode rate, keyed by slot id. The aggregate hides a slot being
+    /// starved by the one beside it; this is the per-slot reading that shows it.
+    slot_decode: BTreeMap<u32, SlotDecode>,
     /// True while any slot is mid-request, which is when the live rates mean anything.
     pub processing: bool,
     /// The loom-serve readings, present only on a loom model. The fields above that loom can
@@ -198,10 +201,24 @@ pub struct LoomState {
     busy_window: VecDeque<(Instant, f64)>,
     /// Share of wall-clock the model spent executing over [`BUSY_WINDOW`].
     pub busy: Option<f64>,
-    /// Server-side time to first output, averaged over the requests that got there during the
-    /// last interval that saw any. Held between requests.
-    pub ttft: Option<f64>,
+    /// `(when, first_output_seconds buckets)` for the reads inside [`TTFT_WINDOW`], oldest first.
+    ttft_window: VecDeque<(Instant, Vec<(f64, f64)>)>,
+    /// Server-side time to first output, p50/p95 over the first outputs in [`TTFT_WINDOW`]. Holds
+    /// the last window that had any; seeded from the incarnation's whole histogram on the first
+    /// read, so a dashboard started on a quiet model still has something to show.
+    pub ttft: Option<Ttft>,
+    /// Whether [`Self::ttft`] covers first outputs inside the window right now, or is held.
+    pub ttft_live: bool,
+    /// Request outcomes at the first read of this incarnation, the zero the counts run from.
+    outcome_base: Option<Outcomes>,
+    /// Rejected / cancelled / failed requests since [`Self::outcome_base`].
+    pub outcomes: Outcomes,
 }
+
+/// How far back the loom TTFT quantiles look. There is one observation per request, so at an
+/// interactive pace a minute holds one or two; five gives p95 something to be a tail of while
+/// still forgetting a cold start within a coffee break.
+const TTFT_WINDOW: Duration = Duration::from_secs(300);
 
 /// How far back the loom busy share looks. `model_duration` lands a whole epoch at a time (a
 /// 512-token prefill chunk is ~0.4 s), so over one second the share swings 77 % → 121 % on a model
@@ -214,6 +231,30 @@ const BUSY_WINDOW: Duration = Duration::from_secs(5);
 struct SlotCounters {
     decoded: i64,
     prefilled: u64,
+}
+
+/// One slot's decode rate, under the aggregate's rules: measured only between two reads that both
+/// saw the slot processing, and held — not zeroed — across reads where its counter stood still.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SlotDecode {
+    /// `None` until the slot has been seen generating: before that it is prefilling, or still
+    /// reporting the previous request's `n_decoded`.
+    tps: Option<f64>,
+    /// Seconds of reads where a generating slot's counter didn't move, folded into the interval
+    /// that sees it move again. A slot starved by a neighbor's prefill batch then reads the rate
+    /// it actually got — one token over the whole batch — rather than holding its old one.
+    pending_secs: f64,
+}
+
+impl SlotDecode {
+    fn advance(&mut self, decoded: f64, dt: f64) {
+        if decoded > 0.0 {
+            self.tps = Some(decoded / (self.pending_secs + dt));
+            self.pending_secs = 0.0;
+        } else if self.tps.is_some() {
+            self.pending_secs += dt;
+        }
+    }
 }
 
 impl App {
@@ -423,6 +464,41 @@ impl App {
     }
 }
 
+impl LoomState {
+    /// Fold one read's TTFT histogram into the window, and take the quantiles over what the window
+    /// saw. A window with no first outputs holds the last quantiles rather than blanking them.
+    fn update_ttft(&mut self, at: Instant, buckets: &[(f64, f64)]) {
+        if buckets.is_empty() {
+            // A build without the histogram: nothing to take quantiles of.
+            self.ttft_live = false;
+            return;
+        }
+        let first_read = self.ttft_window.is_empty();
+        self.ttft_window.push_back((at, buckets.to_vec()));
+        while self.ttft_window.len() > 1
+            && self.ttft_window.front().is_some_and(|(t, _)| at.duration_since(*t) > TTFT_WINDOW)
+        {
+            self.ttft_window.pop_front();
+        }
+        let windowed = match self.ttft_window.front().and_then(|(_, b)| bucket_delta(b, buckets)) {
+            Some(delta) => Ttft::from_buckets(&delta),
+            None => {
+                // The layout changed under a constant incarnation; restart the window on it.
+                self.ttft_window.clear();
+                self.ttft_window.push_back((at, buckets.to_vec()));
+                None
+            }
+        };
+        self.ttft_live = windowed.is_some();
+        if windowed.is_some() {
+            self.ttft = windowed;
+        } else if first_read && self.ttft.is_none() {
+            // Everything the incarnation has served so far, shown as a held reading.
+            self.ttft = Ttft::from_buckets(buckets);
+        }
+    }
+}
+
 impl ServerState {
     fn new(cfg: &ServerConfig) -> Self {
         ServerState {
@@ -472,9 +548,16 @@ impl ModelState {
             prev_slots: BTreeMap::new(),
             prev_slots_at: None,
             prefill_pending_secs: 0.0,
+            slot_decode: BTreeMap::new(),
             processing: false,
             loom: None,
         }
+    }
+
+    /// A processing slot's own decode rate, once it has been seen generating. Held through reads
+    /// where it didn't move — see [`SlotDecode`].
+    pub fn slot_decode_tps(&self, id: u32) -> Option<f64> {
+        self.slot_decode.get(&id).and_then(|s| s.tps)
     }
 
     pub fn decode_history(&self) -> &VecDeque<Option<f64>> {
@@ -562,12 +645,32 @@ impl ModelState {
                 // Prefill goes in as its rate over this interval — the tokens themselves belong to
                 // buckets that have already closed, and a closed bucket can't be backfilled.
                 self.trace.add(prev_at, at, decoded, prefill_tps.map(|tps| tps * dt));
+
+                // Per slot, the same baseline rule as the aggregate: a slot that wasn't processing
+                // at the last read has nothing to diff against yet. Slots that went idle drop out;
+                // their closing tokens are in the aggregate, and they have no line to show it on.
+                let mut per_slot = BTreeMap::new();
+                for s in self.slots.iter().filter(|s| s.is_processing) {
+                    let Some(prev) = self.prev_slots.get(&s.id) else {
+                        continue;
+                    };
+                    let decoded = s.decoded().unwrap_or(0);
+                    // Backwards: the slot picked up a new request between the reads.
+                    let mut st = match self.slot_decode.get(&s.id) {
+                        Some(st) if decoded >= prev.decoded => *st,
+                        _ => SlotDecode::default(),
+                    };
+                    st.advance((decoded - prev.decoded).max(0) as f64, dt);
+                    per_slot.insert(s.id, st);
+                }
+                self.slot_decode = per_slot;
             }
             None => {
                 // First read of a run, or the model reloaded: nothing comparable to measure.
                 self.live_decode_tps = None;
                 self.live_prefill_tps = None;
                 self.prefill_pending_secs = 0.0;
+                self.slot_decode.clear();
             }
         }
         self.prev_slots = cur;
@@ -630,8 +733,13 @@ impl ModelState {
         let reset = prev.as_ref().is_some_and(|(p, _)| cur.is_reset_from(p));
         if reset {
             st.busy_window.clear();
+            st.ttft_window.clear();
+            st.ttft = None;
+            st.outcome_base = None;
         }
         st.busy = busy_share(&mut st.busy_window, at, cur.model_ns);
+        st.outcomes = cur.outcomes.since(st.outcome_base.get_or_insert(cur.outcomes));
+        st.update_ttft(at, &cur.first_output_buckets);
         let measured = prev.as_ref().filter(|_| !reset).and_then(|(p, prev_at)| {
             Some((loom::delta(p, &cur)?, *prev_at, at.duration_since(*prev_at).as_secs_f64()))
         });
@@ -659,9 +767,6 @@ impl ModelState {
                 self.rates.accept_rate =
                     (d.draft_proposed > 0.0).then(|| d.draft_accepted / d.draft_proposed);
                 self.held.accept_rate = self.rates.accept_rate.or(self.held.accept_rate);
-                if d.first_output_count > 0.0 {
-                    st.ttft = Some(d.first_output_sum / d.first_output_count);
-                }
                 // Wall-clock tokens, spread at the span's rate over this interval only: earlier
                 // buckets have closed and repeated the last value, which is the right picture of
                 // a model mid-epoch.
@@ -677,14 +782,13 @@ impl ModelState {
                     // A new incarnation: the held readings describe a process that is gone.
                     self.rates = Rates::default();
                     self.held = Rates::default();
-                    st.ttft = None;
                 }
                 self.live_decode_tps = None;
                 self.live_prefill_tps = None;
                 st.pending_secs = 0.0;
             }
         }
-        st.prev = Some((cur, at));
+        st.prev = Some((cur.clone(), at));
         st.cur = cur;
     }
 
@@ -1115,29 +1219,112 @@ mod tests {
         let drafting = |epochs, decoded, proposed, accepted| LoomSample {
             draft_proposed: Some(proposed),
             draft_accepted: Some(accepted),
-            first_output_sum: 0.5,
             first_output_count: 1.0,
+            first_output_buckets: ttft_hist(&[(0.5, 1.0)]),
+            outcomes: Outcomes { failed: 1.0, ..Outcomes::default() },
             ..loom(epochs, decoded, 0.0, 0.0)
         };
         t.loom_tick(Some(drafting(0.0, 0.0, 0.0, 0.0)));
         t.loom_tick(Some(LoomSample {
-            first_output_sum: 1.4,
             first_output_count: 3.0,
+            first_output_buckets: ttft_hist(&[(0.5, 3.0)]),
+            outcomes: Outcomes { failed: 2.0, ..Outcomes::default() },
             ..drafting(10.0, 30.0, 40.0, 30.0)
         }));
         {
             let m = t.loom_model();
             assert_eq!(m.rates.accept_rate, Some(0.75));
-            let ttft = m.loom.as_ref().unwrap().ttft.unwrap();
-            assert!((ttft - 0.45).abs() < 1e-9, "(1.4 - 0.5) s over two first outputs: {ttft}");
+            let st = m.loom.as_ref().unwrap();
+            // Two first outputs in the window, both under 0.5 s: the median sits mid-bucket.
+            assert_eq!(st.ttft.map(|q| q.p50), Some(0.25));
+            assert!(st.ttft_live);
+            assert_eq!(st.outcomes.failed, 1.0, "one failure since the dashboard started");
         }
         // Re-registered: a new incarnation, its counters already past the old ones.
-        t.loom_tick(Some(LoomSample { incarnation: Some(2), ..drafting(50.0, 100.0, 90.0, 80.0) }));
+        t.loom_tick(Some(LoomSample {
+            incarnation: Some(2),
+            first_output_buckets: ttft_hist(&[(2.5, 4.0)]),
+            outcomes: Outcomes { failed: 3.0, ..Outcomes::default() },
+            ..drafting(50.0, 100.0, 90.0, 80.0)
+        }));
         let m = t.loom_model();
         assert_eq!(m.live_decode_tps, None, "nothing comparable across two processes");
         assert_eq!(m.held.decode_tps, None);
         assert_eq!(m.held.accept_rate, None);
-        assert_eq!(m.loom.as_ref().unwrap().ttft, None);
+        let st = m.loom.as_ref().unwrap();
+        // The new process's own history, held: nothing of the old one's window survives.
+        assert_eq!(st.ttft.map(|q| q.p50), Some(1.25));
+        assert!(!st.ttft_live);
+        assert_eq!(st.outcomes, Outcomes::default(), "counted from the new process's first read");
+    }
+
+    /// A `first_output_seconds` histogram with all its observations in the given buckets, `+Inf`
+    /// closing it.
+    fn ttft_hist(buckets: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let total = buckets.last().map_or(0.0, |b| b.1);
+        buckets.iter().copied().chain([(f64::INFINITY, total)]).collect()
+    }
+
+    #[test]
+    fn loom_ttft_quantiles_cover_the_window_and_hold_once_it_empties() {
+        let mut t = Ticker::new();
+        let at = |n: f64| LoomSample {
+            first_output_count: n,
+            first_output_buckets: ttft_hist(&[(0.1, 0.0), (0.5, n * 0.9), (5.0, n)]),
+            ..idle_loom(loom(0.0, 0.0, 0.0, 0.0))
+        };
+        // Started on a model that has served 10 requests: their quantiles, shown as held.
+        t.loom_tick(Some(at(10.0)));
+        let st = t.loom_model().loom.as_ref().unwrap();
+        let seeded = st.ttft.unwrap();
+        assert!(!st.ttft_live);
+        assert_eq!(seeded.count, 10.0);
+        assert!((seeded.p50 - (0.1 + 0.4 * 5.0 / 9.0)).abs() < 1e-9, "p50 {}", seeded.p50);
+
+        // Ten more inside the window: the tail is what p95 is for.
+        t.loom_tick(Some(LoomSample {
+            first_output_count: 20.0,
+            first_output_buckets: ttft_hist(&[(0.1, 0.0), (0.5, 9.0), (5.0, 20.0)]),
+            ..at(10.0)
+        }));
+        let st = t.loom_model().loom.as_ref().unwrap();
+        let q = st.ttft.unwrap();
+        assert!(st.ttft_live);
+        assert_eq!(q.count, 10.0, "only the window's own first outputs");
+        // All ten new ones were slow: 0.5–5 s, the p95 near the top of it.
+        assert!((q.p50 - (0.5 + 4.5 * 0.5)).abs() < 1e-9, "p50 {}", q.p50);
+        assert!((q.p95 - (0.5 + 4.5 * 0.95)).abs() < 1e-9, "p95 {}", q.p95);
+
+        // Quiet for longer than the window: the reading holds, marked as no longer live.
+        let quiet = LoomSample {
+            first_output_count: 20.0,
+            first_output_buckets: ttft_hist(&[(0.1, 0.0), (0.5, 9.0), (5.0, 20.0)]),
+            ..at(10.0)
+        };
+        for _ in 0..TTFT_WINDOW.as_secs() + 2 {
+            t.loom_tick(Some(quiet.clone()));
+        }
+        let st = t.loom_model().loom.as_ref().unwrap();
+        assert!(!st.ttft_live);
+        assert_eq!(st.ttft, Some(q), "the last window's quantiles stand");
+        assert!(st.ttft_window.len() <= TTFT_WINDOW.as_secs() as usize + 1, "the window is bounded");
+    }
+
+    #[test]
+    fn loom_failures_count_from_the_first_read_not_the_process_start() {
+        let mut t = Ticker::new();
+        let with = |failed, rejected, cancelled| LoomSample {
+            outcomes: Outcomes { failed, rejected, cancelled },
+            ..idle_loom(loom(0.0, 0.0, 0.0, 0.0))
+        };
+        // An hour-old cancel and rejection, from before the dashboard was watching.
+        t.loom_tick(Some(with(0.0, 3.0, 1.0)));
+        assert_eq!(t.loom_model().loom.as_ref().unwrap().outcomes, Outcomes::default());
+        t.loom_tick(Some(with(2.0, 3.0, 2.0)));
+        assert_eq!(
+            t.loom_model().loom.as_ref().unwrap().outcomes,
+            Outcomes { failed: 2.0, rejected: 0.0, cancelled: 1.0 }
+        );
     }
 
     #[test]
@@ -1341,6 +1528,53 @@ mod tests {
         // And exactly once: the next interval sees an idle slot with nothing left to give.
         t.tick(Some(flat), vec![busy(0, 100, 16), idle(1, 60)]);
         assert_eq!(t.model().live_decode_tps, Some(30.0));
+    }
+
+    #[test]
+    fn each_slot_reads_its_own_decode_rate_and_a_starved_one_shows() {
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![busy(0, 100, 500), busy(1, 50, 500)]);
+        t.tick(Some(flat.clone()), vec![busy(0, 130, 500), busy(1, 80, 500)]);
+        assert_eq!(t.model().slot_decode_tps(0), Some(30.0));
+        assert_eq!(t.model().slot_decode_tps(1), Some(30.0));
+
+        // Slot 1 stops moving while slot 0 carries on. A read where it stood still holds...
+        t.tick(Some(flat.clone()), vec![busy(0, 160, 500), busy(1, 80, 500)]);
+        assert_eq!(t.model().slot_decode_tps(1), Some(30.0), "held, not a zero it never measured");
+        // ...and the token that finally lands is rated over the whole wait: starved, and it shows.
+        t.tick(Some(flat.clone()), vec![busy(0, 190, 500), busy(1, 81, 500)]);
+        let m = t.model();
+        assert_eq!(m.slot_decode_tps(0), Some(30.0));
+        assert_eq!(m.slot_decode_tps(1), Some(0.5), "one token over two seconds");
+        assert_eq!(m.live_decode_tps, Some(31.0), "the aggregate alone would hide it");
+
+        // A stalled read keeps every slot's baseline; the next one rates over both seconds.
+        t.stalled_tick();
+        t.tick(Some(flat), vec![busy(0, 250, 500), busy(1, 141, 500)]);
+        assert_eq!(t.model().slot_decode_tps(0), Some(30.0));
+        assert_eq!(t.model().slot_decode_tps(1), Some(30.0));
+    }
+
+    #[test]
+    fn a_slot_has_no_rate_until_it_is_seen_generating() {
+        let mut t = Ticker::new();
+        let flat = sample(0.0, 0.0);
+        t.tick(Some(flat.clone()), vec![idle(0, 1041)]);
+        // Entering a request with the last one's 1041 still on it: nothing to diff against.
+        t.tick(Some(flat.clone()), vec![busy(0, 1041, 0)]);
+        assert_eq!(t.model().slot_decode_tps(0), None);
+        // Prefilling: a baseline now, but no decode to rate.
+        t.tick(Some(flat.clone()), vec![busy(0, 1041, 2048)]);
+        assert_eq!(t.model().slot_decode_tps(0), None);
+        // Generation starts and the counter drops to the new request's count: still no span.
+        t.tick(Some(flat.clone()), vec![busy(0, 5, 2048)]);
+        assert_eq!(t.model().slot_decode_tps(0), None);
+        t.tick(Some(flat.clone()), vec![busy(0, 35, 2048)]);
+        assert_eq!(t.model().slot_decode_tps(0), Some(30.0));
+        // Finished: the slot leaves the active set and its rate with it.
+        t.tick(Some(flat), vec![idle(0, 40)]);
+        assert_eq!(t.model().slot_decode_tps(0), None);
     }
 
     #[test]

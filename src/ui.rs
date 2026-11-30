@@ -350,7 +350,12 @@ fn model_lines(
         out.push(slots_line(model));
         // Only a slot that is actually processing has meaningful occupancy; an idle one still
         // carries the previous request's numbers.
-        out.extend(model.active_slots().into_iter().map(|slot| slot_line(slot, w)));
+        out.extend(
+            model
+                .active_slots()
+                .into_iter()
+                .map(|slot| slot_line(slot, model.slot_decode_tps(slot.id), w)),
+        );
     }
 }
 
@@ -376,6 +381,11 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
     }
     if model.is_sleeping() {
         spans.push(Span::styled("  sleeping", Style::default().fg(theme::YELLOW)));
+        used += 10;
+    }
+    // Loom admission closed: what is in flight finishes, anything new is turned away.
+    if model.loom.as_ref().is_some_and(|l| l.cur.is_draining()) {
+        spans.push(Span::styled("  draining", Style::default().fg(theme::YELLOW)));
         used += 10;
     }
     // A timed-out scrape is the dispatcher loading a model, not a fault: mark it in the header
@@ -532,7 +542,7 @@ fn slots_line(model: &ModelState) -> Line<'static> {
     Line::from(spans)
 }
 
-/// `  busy  87%   draft 44.1%   ttft 0.42s`
+/// `  busy  87%   draft 44.1%   ttft p50 280ms p95 1.2s   failed 2`
 ///
 /// `busy` is the share of wall-clock the model spent executing — loom's `model_duration` counter,
 /// and the one utilization figure llama-server has no equivalent of.
@@ -560,18 +570,44 @@ fn loom_work_line(model: &ModelState, loom: &LoomState) -> Line<'static> {
         }
     }
 
+    // Quantiles over the TTFT window; parenthesized once the window has emptied out, like every
+    // other held reading.
     spans.push(Span::styled("   ttft ", theme::label()));
     match loom.ttft {
-        Some(t) => spans.push(Span::styled(fmt_secs(t), theme::value())),
+        Some(t) => {
+            let text = format!("p50 {} p95 {}", fmt_secs(t.p50), fmt_secs(t.p95));
+            if loom.ttft_live {
+                spans.push(Span::styled(text, theme::value()));
+            } else {
+                spans.push(Span::styled(format!("({text})"), theme::dim()));
+            }
+        }
         None => spans.push(Span::styled("—", theme::dim())),
+    }
+
+    // Since the dashboard started (or the deployment re-registered), and only once non-zero: a
+    // permanent `failed 0` is a column nobody reads until it matters. A cancel is the client
+    // hanging up, so it warns rather than alarms.
+    let o = loom.outcomes;
+    let red = Style::default().fg(theme::RED);
+    for (label, n, style) in [
+        ("failed", o.failed, red),
+        ("rejected", o.rejected, red),
+        ("cancelled", o.cancelled, Style::default().fg(theme::YELLOW)),
+    ] {
+        if n > 0.0 {
+            spans.push(Span::styled(format!("   {label} {n:.0}"), style));
+        }
     }
     Line::from(spans)
 }
 
-/// `  rows ▓░░░ 1/4  decode 1 · prefill 0   queue 0   kv 21K/32K`
+/// `  rows ▓░░░ 1/4  decode 1 · prefill 0 · oldest 6s   queue 1 (40s)   kv 21K/32K`
 ///
 /// Loom's rows are llama-server's slots under another name, so the line is laid out the same way.
-/// `kv` is the token pool, which between requests is mostly the prefix cache.
+/// `kv` is the token pool, which between requests is mostly the prefix cache. The ages say how
+/// long the oldest request has been in flight and waiting: a queue of 1 for 0.2 s and for 40 s
+/// are different situations.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn loom_rows_line(loom: &LoomState) -> Line<'static> {
     let s = &loom.cur;
@@ -604,8 +640,15 @@ fn loom_rows_line(loom: &LoomState) -> Line<'static> {
         spans.push(Span::styled(" · backpressured ", theme::dim()));
         spans.push(Span::styled(format!("{:.0}", s.backpressured_rows), warn(s.backpressured_rows)));
     }
+    if s.active > 0.0 && s.oldest_active_age > 0.0 {
+        spans.push(Span::styled(" · oldest ", theme::dim()));
+        spans.push(Span::styled(fmt_age(s.oldest_active_age), theme::value()));
+    }
     spans.push(Span::styled("   queue ", theme::label()));
     spans.push(Span::styled(format!("{:.0}", s.queued), warn(s.queued)));
+    if s.queued > 0.0 && s.oldest_queued_age > 0.0 {
+        spans.push(Span::styled(format!(" ({})", fmt_age(s.oldest_queued_age)), warn(s.queued)));
+    }
     if s.pool_capacity > 0.0 {
         spans.push(Span::styled("   kv ", theme::label()));
         spans.push(Span::styled(
@@ -620,8 +663,10 @@ fn loom_rows_line(loom: &LoomState) -> Line<'static> {
     Line::from(spans)
 }
 
-/// `  slot 3 ██████░░░░  187 / 4096   cache 25%   gen 35%`, or `gen 1234` without a token limit
-fn slot_line(slot: &Slot, w: usize) -> Line<'static> {
+/// `  slot 3 ██████░░░░  187 / 4096   cache 25%   gen 35%   41.2 tok/s`, or `gen 1234` without a
+/// token limit. The rate is this slot's own, once it is generating: beside its neighbors it shows
+/// a request being starved, which the aggregate decode row sums away.
+fn slot_line(slot: &Slot, decode_tps: Option<f64>, w: usize) -> Line<'static> {
     let (used, total) = slot.context_fill().unwrap_or((0, 0));
     let ratio = if total == 0 { 0.0 } else { used as f64 / total as f64 };
 
@@ -637,13 +682,17 @@ fn slot_line(slot: &Slot, w: usize) -> Line<'static> {
         _ => {}
     }
 
+    let rate = decode_tps.map(|v| format!("   {v:.1} tok/s"));
+
     let head = format!("{INDENT}slot {} ", slot.id);
-    let bar_w = w
-        .saturating_sub(head.chars().count() + tail.chars().count())
-        .clamp(4, 48);
+    let tail_w = tail.chars().count() + rate.as_ref().map_or(0, |r| r.chars().count());
+    let bar_w = w.saturating_sub(head.chars().count() + tail_w).clamp(4, 48);
     let mut spans = vec![Span::styled(head, theme::label())];
     spans.extend(bar(ratio, bar_w, theme::fill_color(ratio)));
     spans.push(Span::styled(tail, theme::value()));
+    if let Some(rate) = rate {
+        spans.push(Span::styled(rate, Style::default().fg(theme::DECODE)));
+    }
     Line::from(spans)
 }
 
@@ -881,9 +930,21 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
-/// `0.42s`, or `850ms` below a second — TTFT spans both.
+/// `850ms`, `2.4s`, `12s` — TTFT spans all three. Interpolated out of buckets that go 1, 2.5, 5
+/// per decade, so a second decimal would be precision the histogram doesn't have.
 fn fmt_secs(s: f64) -> String {
-    if s < 1.0 { format!("{:.0}ms", s * 1000.0) } else { format!("{s:.2}s") }
+    match s {
+        s if s < 1.0 => format!("{:.0}ms", s * 1000.0),
+        s if s < 10.0 => format!("{s:.1}s"),
+        s => format!("{s:.0}s"),
+    }
+}
+
+/// A request's age: `6s`, `40s`, `3m12s`. Whole seconds; at a glance only the magnitude matters.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn fmt_age(s: f64) -> String {
+    let s = s.max(0.0).round() as u64;
+    if s < 120 { format!("{s}s") } else { format!("{}m{:02}s", s / 60, s % 60) }
 }
 
 /// Token counts, abbreviated: 262144 -> `256K`.
@@ -1189,6 +1250,48 @@ mod tests {
     }
 
     #[test]
+    fn each_generating_slot_shows_its_own_decode_rate() {
+        // `one_model` doesn't move the slot counters, so drive two slots by hand: slot 0 at
+        // 30 tok/s, slot 1 starved to 2.
+        let mut app = App::new(&Config::default());
+        let base = Instant::now();
+        for tick in 0u32..3 {
+            let slots = format!(
+                r#"[{{"id":0,"n_ctx":4096,"speculative":false,"is_processing":true,
+                     "n_prompt_tokens":100,"n_prompt_tokens_processed":100,
+                     "next_token":[{{"n_remain":-1,"n_decoded":{}}}]}},
+                    {{"id":1,"n_ctx":4096,"speculative":false,"is_processing":true,
+                     "n_prompt_tokens":100,"n_prompt_tokens_processed":100,
+                     "next_token":[{{"n_remain":-1,"n_decoded":{}}}]}}]"#,
+                10 + tick * 30,
+                10 + tick * 2
+            );
+            app.apply(ServerSnapshot {
+                index: 1,
+                health: Ok(()),
+                total_models: 22,
+                loading: 0,
+                models: vec![ModelScrape {
+                    id: "m".to_string(),
+                    at: base + Duration::from_secs(u64::from(tick) + 1),
+                    meta: None,
+                    sample: None,
+                    slots: serde_json::from_str(&slots).unwrap(),
+                    props: None,
+                    loom: None,
+                    error: None,
+                    stalled: false,
+                }],
+            });
+        }
+        let out = draw(&mut app, 80, 24);
+        println!("\n{out}\n");
+        let row = |id: &str| out.lines().find(|l| l.contains(&format!("slot {id} "))).unwrap().to_string();
+        assert!(row("0").contains("gen 70   30.0 tok/s"), "{}", row("0"));
+        assert!(row("1").contains("gen 14   2.0 tok/s"), "{}", row("1"));
+    }
+
+    #[test]
     fn a_model_without_a_drafter_has_no_spec_row() {
         // humanizer-12b at b12858: speculative false, types "none", spec counters at zero.
         let slots = r#"[{"id":0,"n_ctx":32768,"speculative":false,"is_processing":true,
@@ -1213,7 +1316,7 @@ mod tests {
 
     #[test]
     fn renders_a_loom_model_with_its_own_rows() {
-        use crate::loom::LoomSample;
+        use crate::loom::{LoomSample, Outcomes};
         let mut app = populated_app();
         let base = Instant::now();
         for tick in 0u32..3 {
@@ -1244,10 +1347,15 @@ mod tests {
                         // Present at zero, as on the live non-speculative card.
                         draft_proposed: Some(0.0),
                         draft_accepted: Some(0.0),
-                        first_output_sum: 0.42 * t,
                         first_output_count: t,
+                        first_output_buckets: vec![(0.1, 0.0), (0.5, t), (f64::INFINITY, t)],
                         active: 1.0,
                         queued: 2.0,
+                        oldest_active_age: 6.36,
+                        oldest_queued_age: 40.4,
+                        admission_open: Some(0.0),
+                        // The cancel predates the dashboard; the failure happens while it watches.
+                        outcomes: Outcomes { cancelled: 1.0, failed: t.min(1.0), rejected: 0.0 },
                         decode_rows: 1.0,
                         session_capacity: 4.0,
                         pool_resident: 22_080.0,
@@ -1265,8 +1373,14 @@ mod tests {
         assert!(out.contains("32K ctx"), "context window from /v1/models");
         assert!(out.contains("32.0 tok/s"), "decode from the live counters");
         assert!(out.contains("busy 100%"));
-        assert!(out.contains("ttft 420ms"));
-        assert!(out.contains("rows ▓░░░ 1/4  decode 1 · prefill 0   queue 2   kv 21K/32K"));
+        // Two first outputs inside the window, both in the 0.1–0.5 s bucket.
+        assert!(out.contains("ttft p50 300ms p95 480ms"), "ttft quantiles:\n{out}");
+        assert!(out.contains("   failed 1"), "a failure since the dashboard started");
+        assert!(!out.contains("cancelled"), "a cancel from before it started is not news");
+        assert!(out.contains("Inkling-2-Mini  draining"), "admission closed, in the header");
+        assert!(out.contains(
+            "rows ▓░░░ 1/4  decode 1 · prefill 0 · oldest 6s   queue 2 (40s)   kv 21K/32K"
+        ));
         // Series present but never moved: no drafter, so no draft column — and none of the
         // llama-only rows.
         assert!(!out.contains("draft"));
