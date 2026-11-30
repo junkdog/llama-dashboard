@@ -690,6 +690,21 @@ impl ModelState {
         self.slots.iter().any(|s| s.speculative)
     }
 
+    /// The label for the speculation row, or `None` when there is no row to draw.
+    ///
+    /// Gated on the slots' `speculative` flag: a model without a drafter still exports the
+    /// `spec_decode_*` counters, at zero (verified at b12858), so their presence proves nothing.
+    /// The drafter's name comes from whichever slot has served a request; before any has, the row
+    /// says `spec`. With the slots endpoint off, drafts that have actually happened are the only
+    /// evidence left.
+    pub fn spec_label(&self) -> Option<String> {
+        let drafted = self.cur.as_ref().is_some_and(|s| s.drafts > 0.0);
+        if !self.is_speculative() && !drafted {
+            return None;
+        }
+        Some(self.slots.iter().find_map(Slot::spec_label).unwrap_or_else(|| "spec".to_string()))
+    }
+
     pub fn queue_depth(&self) -> f64 {
         self.cur.as_ref().map_or(0.0, |s| s.requests_deferred)
     }

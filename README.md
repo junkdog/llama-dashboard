@@ -14,15 +14,15 @@ There is no way to *load* one, by design, and loom models are never written to a
 │ ▏rocm · qwen3.6-35B-A3B-UD-Q8_K_XL  Q8_0                     36.4 GiB · 256K ctx │
 │   decode                             ╌▇▇█▇█▇▆█▇▆▇   20.9 tok/s                   │
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                   │
-│   MTP  69.9%  pos0 79.1%  pos1 60.6%  tok/dec 2.41                               │
-│   slots ▓░░░ 1/4   queue 0   avg busy/dec 1.04   spec                            │
+│   MTP       69.9%  pos 79 61  tok/dec 2.41                                       │
+│   slots ▓░░░ 1/4   queue 0   avg busy/dec 1.04                                   │
 │   slot 1 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  387 / 262144   cache 0%   gen 41%       │
 │ ──────────────────────────────────────────────────────────────────────────────── │
 │ ▏vulkan · LFM2.5-2.6B-Q8_0                                     2.7 GiB · 64K ctx │
 │   decode                             ╌█▇███████████   45.8 tok/s                 │
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                  │
 │   slots ▓░ 1/2   queue 0   avg busy/dec 1.00                                     │
-│   slot 1 ███████████░░░░░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 1%       │
+│   slot 1 ███████████░░░░░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 214      │
 └ q quit · jk scroll · p pause · r refresh · u unload · ? help ────────────────────┘
 ```
 
@@ -110,14 +110,20 @@ Per loaded model, on every configured dispatcher:
 - **reuse** — share of all prompt tokens the prefix cache has served since the model loaded, on
   the prefill row. Blank on a dispatcher older than `b10548`, which does not measure it; that is
   not the same as 0 %. The per-slot `cache` figure below it is one request's hit rate.
-- **MTP acceptance**, overall and per draft position. A collapsing `pos1` is the signal that
-  `spec-draft-n-max = 2` has stopped earning its keep.
+- **speculative acceptance**, overall and per draft position in integer percent
+  (`pos 79 61`). The row is labeled with the drafter from the slots' `speculative.types`
+  (`MTP`, `DSpark`, `ngram`, combined as `MTP+ngram`; `spec` until a slot has served a request)
+  and is absent on a model without one. A collapsing last position is the signal that
+  `spec-draft-n-max` is set deeper than the drafter earns. On a narrow pane the deepest positions
+  are dropped first, marked `…`, so `tok/dec` always stays visible.
 - **tok/dec** — tokens per `llama_decode()` call, the end-to-end speculative-decode multiplier
   (1.0 without speculation).
 - **slots / queue** — busy slots, deferred requests, mean busy slots per decode.
 - **peak** — the largest context the model has ever held, against its window (`peak 36K/256K ctx`
   in the header). A high-water mark over the child's life, not a live reading.
-- **context fill / cache / progress** for the slot that is actually processing.
+- **context fill / cache / progress** for the slot that is actually processing. `gen 41%` is
+  progress against the request's `max_tokens`; a request without one (most chat clients) shows
+  the tokens generated so far instead, `gen 214`.
 
 Reading conventions:
 

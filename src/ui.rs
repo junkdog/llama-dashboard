@@ -258,7 +258,11 @@ fn model_lines(
         return;
     }
 
-    out.push(spec_line(model));
+    // No row at all without a drafter: a permanent `— tok/dec 1.00` would read as speculation
+    // that never pays off.
+    if let Some(label) = model.spec_label() {
+        out.push(spec_line(model, &label, w));
+    }
     if model.slots_available() {
         out.push(slots_line(model));
         // Only a slot that is actually processing has meaningful occupancy; an idle one still
@@ -348,46 +352,69 @@ fn rate_line(
     Line::from(spans)
 }
 
-/// `  MTP 77.4%  pos0 84.3%  pos1 70.5%  tok/dec 2.63`
-fn spec_line(model: &ModelState) -> Line<'static> {
+/// `  DSpark   16.2%  pos 57 29 14 7 3 2 1  tok/dec 2.13`
+///
+/// Per-position acceptance is integer percent, one column per position: a DSpark drafter goes 7
+/// deep, and the old `pos0 84.3%` form ran that to ~120 columns and clipped `tok/dec` — the
+/// end-to-end figure, and the one that has to survive. Positions that don't fit are dropped from
+/// the deep end, which is where acceptance has already collapsed anyway.
+fn spec_line(model: &ModelState, label: &str, w: usize) -> Line<'static> {
     let live = &model.rates;
     let held = &model.held;
     // Between requests the counters stop advancing, so every spec figure would otherwise blank
     // out at once. Fall back to the held reading and dim it.
     let stale = live.accept_rate.is_none();
+    let rate_style =
+        |v: f64| if stale { theme::dim() } else { Style::default().fg(theme::accept_color(v)) };
 
-    let mut spans = vec![Span::styled(format!("{INDENT}MTP "), theme::label())];
+    let mut head = vec![Span::styled(format!("{INDENT}{label:<8}"), theme::label())];
     match live.accept_rate.or(held.accept_rate) {
-        Some(v) => spans.push(Span::styled(
-            format!("{:>5.1}%", v * 100.0),
-            if stale { theme::dim() } else { Style::default().fg(theme::accept_color(v)) },
-        )),
+        Some(v) => head.push(Span::styled(format!(" {:>5.1}%", v * 100.0), rate_style(v))),
         // Absent is not zero: the per-position series don't exist until spec decoding has run.
-        None => spans.push(Span::styled("    —", theme::dim())),
-    }
-
-    let per_pos = if live.accept_per_pos.is_empty() { &held.accept_per_pos } else { &live.accept_per_pos };
-    for (i, v) in per_pos.iter().enumerate() {
-        spans.push(Span::styled(format!("  pos{i} "), theme::label()));
-        spans.push(Span::styled(
-            format!("{:.1}%", v * 100.0),
-            if stale { theme::dim() } else { Style::default().fg(theme::accept_color(*v)) },
-        ));
+        None => head.push(Span::styled("     —", theme::dim())),
     }
 
     // Session-scoped, so it stays put between requests rather than going stale with the rest.
-    spans.push(Span::styled("  tok/dec ", theme::label()));
+    let mut tail = vec![Span::styled("  tok/dec ", theme::label())];
     match model.tokens_per_decode {
-        Some(v) => spans.push(Span::styled(format!("{v:.2}"), theme::value())),
-        None => spans.push(Span::styled("—", theme::dim())),
+        Some(v) => tail.push(Span::styled(format!("{v:.2}"), theme::value())),
+        None => tail.push(Span::styled("—", theme::dim())),
     }
     if stale && held.accept_rate.is_some() {
-        spans.push(Span::styled("   (last)", theme::dim()));
+        tail.push(Span::styled("   (last)", theme::dim()));
     }
+
+    let per_pos = if live.accept_per_pos.is_empty() { &held.accept_per_pos } else { &live.accept_per_pos };
+    let width = |spans: &[Span<'_>]| spans.iter().map(|s| s.content.chars().count()).sum::<usize>();
+    let mut room = w.saturating_sub(width(&head) + width(&tail));
+    let cells: Vec<String> = per_pos.iter().map(|v| format!(" {:.0}", v * 100.0)).collect();
+    let all: usize = cells.iter().map(|c| c.chars().count()).sum();
+
+    let mut spans = head;
+    const POS: &str = "  pos";
+    const MORE: &str = " …";
+    if !cells.is_empty() && room >= POS.len() + all {
+        spans.push(Span::styled(POS, theme::label()));
+        spans.extend(per_pos.iter().zip(cells).map(|(v, c)| Span::styled(c, rate_style(*v))));
+    } else if !cells.is_empty() && room > POS.len() + MORE.chars().count() {
+        // Some, not all: mark the cut so a short list isn't read as a shallow drafter.
+        room -= POS.len() + MORE.chars().count();
+        spans.push(Span::styled(POS, theme::label()));
+        for (v, c) in per_pos.iter().zip(cells) {
+            let n = c.chars().count();
+            if n > room {
+                break;
+            }
+            room -= n;
+            spans.push(Span::styled(c, rate_style(*v)));
+        }
+        spans.push(Span::styled(MORE, theme::dim()));
+    }
+    spans.extend(tail);
     Line::from(spans)
 }
 
-/// `  slots ▓▓░░ 2/4   queue 0   avg busy/dec 1.05   spec`
+/// `  slots ▓▓░░ 2/4   queue 0   avg busy/dec 1.05`
 fn slots_line(model: &ModelState) -> Line<'static> {
     let busy = model.busy_slots();
     let total = model.total_slots();
@@ -418,9 +445,6 @@ fn slots_line(model: &ModelState) -> Line<'static> {
     if let Some(busy_slots) = model.cur.as_ref().map(|s| s.busy_slots_per_decode) {
         spans.push(Span::styled("   avg busy/dec ", theme::label()));
         spans.push(Span::styled(format!("{busy_slots:.2}"), theme::value()));
-    }
-    if model.is_speculative() {
-        spans.push(Span::styled("   spec", Style::default().fg(theme::ORANGE)));
     }
     Line::from(spans)
 }
@@ -513,7 +537,7 @@ fn loom_rows_line(loom: &LoomState) -> Line<'static> {
     Line::from(spans)
 }
 
-/// `  slot 3 ██████░░░░  187 / 4096   cache 25%   gen 87/250`
+/// `  slot 3 ██████░░░░  187 / 4096   cache 25%   gen 35%`, or `gen 1234` without a token limit
 fn slot_line(slot: &Slot, w: usize) -> Line<'static> {
     let (used, total) = slot.context_fill().unwrap_or((0, 0));
     let ratio = if total == 0 { 0.0 } else { used as f64 / total as f64 };
@@ -522,8 +546,12 @@ fn slot_line(slot: &Slot, w: usize) -> Line<'static> {
     if let Some(hit) = slot.cache_hit_rate() {
         tail.push_str(&format!("   cache {:.0}%", hit * 100.0));
     }
-    if let Some(p) = slot.progress() {
-        tail.push_str(&format!("   gen {:.0}%", p * 100.0));
+    // A request with no `max_tokens` has no end to measure against — most chat clients send
+    // none — so it gets the count instead of a percentage.
+    match (slot.progress(), slot.decoded()) {
+        (Some(p), _) => tail.push_str(&format!("   gen {:.0}%", p * 100.0)),
+        (None, Some(n)) if n > 0 => tail.push_str(&format!("   gen {n}")),
+        _ => {}
     }
 
     let head = format!("{INDENT}slot {} ", slot.id);
@@ -938,6 +966,7 @@ mod tests {
                         r#"[{{"id":0,"n_ctx":262144,"speculative":true,"is_processing":true,
                              "n_prompt_tokens":36000,"n_prompt_tokens_processed":35900,
                              "n_prompt_tokens_cache":9000,
+                             "params":{{"speculative.types":"none,draft-mtp"}},
                              "next_token":[{{"has_next_token":true,"n_remain":163,"n_decoded":{}}}]}},
                             {{"id":1,"n_ctx":262144,"speculative":true,"is_processing":false}}]"#,
                         tick * 55
@@ -989,10 +1018,111 @@ mod tests {
         assert!(out.contains("decode") && out.contains("prefill"));
         assert!(out.contains("(nothing loaded)"), "idle dispatcher is called out");
         assert!(out.contains("tok/dec"));
+        // The drafter named from the slot's `speculative.types`, positions in the compact form.
+        assert!(out.contains("  MTP       77.5%  pos 85 70  tok/dec"), "spec row:\n{out}");
         // Session prompt-cache reuse rides the prefill row: 88000 / (88000 + 127308).
         assert!(out.contains("reuse  41%"), "prompt reuse on the prefill row");
         // High-water context against the window, in the header.
         assert!(out.contains("peak 35K/256K ctx"), "context high-water in the header");
+    }
+
+    /// One vulkan model on dispatcher 1, three ticks apart, drafting `pos_shares` of each
+    /// verification step per position. An empty `pos_shares` is a model that never drafts.
+    fn one_model(slots: &str, pos_shares: &[f64]) -> App {
+        let mut app = App::new(&Config::default());
+        let base = Instant::now();
+        for tick in 0u32..3 {
+            let mut sample = loaded_sample(f64::from(tick) * 250.0, f64::from(tick) * 4.5);
+            if pos_shares.is_empty() {
+                // Present at zero, as on the live non-speculative humanizer-12b at b12858.
+                (sample.draft_tokens, sample.draft_accepted, sample.drafts) = (0.0, 0.0, 0.0);
+                sample.accepted_per_pos.clear();
+            } else {
+                sample.accepted_per_pos = pos_shares.iter().map(|s| sample.drafts * s).collect();
+            }
+            app.apply(ServerSnapshot {
+                index: 1,
+                health: Ok(()),
+                total_models: 22,
+                models: vec![ModelScrape {
+                    id: "MiniCPM5-2B-Q8_0".to_string(),
+                    at: base + Duration::from_secs(u64::from(tick) + 1),
+                    meta: None,
+                    sample: Some(sample),
+                    slots: serde_json::from_str(slots).unwrap(),
+                    props: None,
+                    loom: None,
+                    error: None,
+                    stalled: false,
+                }],
+            });
+        }
+        app
+    }
+
+    /// MiniCPM5's DSpark slot at b12858, mid-generation on a request with no `max_tokens`.
+    const DSPARK_UNLIMITED: &str = r#"[
+        {"id":0,"n_ctx":131072,"speculative":true,"is_processing":true,
+         "n_prompt_tokens":114,"n_prompt_tokens_processed":26,"n_prompt_tokens_cache":0,
+         "params":{"speculative.types":"none,draft-dspark"},
+         "next_token":[{"has_next_token":true,"n_remain":-1,"n_decoded":81}]},
+        {"id":1,"n_ctx":131072,"speculative":true,"is_processing":false}]"#;
+
+    const SEVEN_DEEP: [f64; 7] = [0.88, 0.78, 0.65, 0.52, 0.41, 0.30, 0.22];
+
+    #[test]
+    fn a_seven_deep_drafter_fits_eighty_columns_with_tok_dec_intact() {
+        let mut app = one_model(DSPARK_UNLIMITED, &SEVEN_DEEP);
+        let out = draw(&mut app, 80, 24);
+        println!("\n{out}\n");
+        let row = out.lines().find(|l| l.contains("DSpark")).expect("spec row labeled DSpark");
+        assert!(row.contains("pos 88 78 65 52 41 30 22"), "every position: {row}");
+        assert!(row.contains("tok/dec 2.60"), "tok/dec survives: {row}");
+        assert!(!out.contains("MTP"), "not mislabeled");
+    }
+
+    #[test]
+    fn a_narrow_pane_drops_deep_positions_before_tok_dec() {
+        let mut app = one_model(DSPARK_UNLIMITED, &SEVEN_DEEP);
+        let out = draw(&mut app, 52, 24);
+        println!("\n{out}\n");
+        let row = out.lines().find(|l| l.contains("DSpark")).expect("spec row");
+        assert!(row.contains("pos 88 78"), "shallow positions kept: {row}");
+        assert!(!row.contains(" 22 "), "deepest position dropped: {row}");
+        assert!(row.contains('…'), "the cut is marked: {row}");
+        assert!(row.contains("tok/dec 2.60"), "tok/dec survives: {row}");
+    }
+
+    #[test]
+    fn an_unlimited_request_counts_tokens_instead_of_reading_full() {
+        let mut app = one_model(DSPARK_UNLIMITED, &SEVEN_DEEP);
+        let out = draw(&mut app, 80, 24);
+        let slot = out.lines().find(|l| l.contains("slot 0")).expect("slot row");
+        assert!(slot.contains("gen 81"), "decoded count: {slot}");
+        assert!(!slot.contains("gen 100%"), "no false 100 %: {slot}");
+    }
+
+    #[test]
+    fn a_model_without_a_drafter_has_no_spec_row() {
+        // humanizer-12b at b12858: speculative false, types "none", spec counters at zero.
+        let slots = r#"[{"id":0,"n_ctx":32768,"speculative":false,"is_processing":true,
+            "n_prompt_tokens":120,"n_prompt_tokens_processed":98,
+            "params":{"speculative.types":"none"},
+            "next_token":[{"has_next_token":true,"n_remain":-1,"n_decoded":22}]}]"#;
+        let mut app = one_model(slots, &[]);
+        let out = draw(&mut app, 80, 24);
+        println!("\n{out}\n");
+        assert!(out.contains("decode") && out.contains("slots"));
+        assert!(!out.contains("tok/dec") && !out.contains("MTP"), "no spec row:\n{out}");
+    }
+
+    #[test]
+    fn a_speculating_model_that_has_not_served_yet_is_labeled_generically() {
+        // Never-used slots carry no params, so the drafter can't be named yet.
+        let slots = r#"[{"id":0,"n_ctx":32768,"speculative":true,"is_processing":false}]"#;
+        let mut app = one_model(slots, &[]);
+        let out = draw(&mut app, 80, 24);
+        assert!(out.contains("│   spec         —  tok/dec"), "generic row:\n{out}");
     }
 
     #[test]

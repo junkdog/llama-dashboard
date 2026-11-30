@@ -113,9 +113,22 @@ pub struct Slot {
     pub n_prompt_tokens_processed: Option<u64>,
     #[serde(default)]
     pub n_prompt_tokens_cache: Option<u64>,
+    /// The sampler dump. Only `speculative.types` is read; the other ~40 keys are skipped.
+    #[serde(default)]
+    pub params: Option<SlotParams>,
     /// An **array**, not an object — upstream docs disagree with this build. Read `[0]`.
     #[serde(default)]
     pub next_token: Option<Vec<NextToken>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SlotParams {
+    /// Comma-separated drafting modes: `"none,draft-mtp"`, `"none,draft-dspark"`, … — verified
+    /// live at b12858. The per-slot value is the truthful one; `/props` defaults read `"none"`
+    /// even on a speculating model. Carried by any slot that has served a request, and kept while
+    /// it idles; a never-used slot has no `params` at all.
+    #[serde(default, rename = "speculative.types")]
+    pub speculative_types: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -173,12 +186,44 @@ impl Slot {
     }
 
     /// Generation progress, `decoded / (decoded + remaining)`.
+    ///
+    /// `None` on a request with no token limit: llama.cpp reports `n_remain: -1` for the whole
+    /// request then (verified live at b12858 — 1140 tokens decoded, `-1` on every read), and
+    /// clamping that to zero made `total == done`, so every chat client that omits `max_tokens`
+    /// read `gen 100%` from its first token.
     pub fn progress(&self) -> Option<f64> {
         let nt = self.next_token()?;
+        if nt.n_remain < 0 {
+            return None;
+        }
         let done = nt.n_decoded.max(0) as f64;
-        let total = done + nt.n_remain.max(0) as f64;
+        let total = done + nt.n_remain as f64;
         (total > 0.0).then(|| done / total)
     }
+
+    /// The drafter this slot speculates with, as a short label — see [`spec_label`]. `None` on a
+    /// never-used slot, which carries no `params` yet.
+    pub fn spec_label(&self) -> Option<String> {
+        spec_label(self.params.as_ref()?.speculative_types.as_deref()?)
+    }
+}
+
+/// Short label for a `speculative.types` value: `none` entries dropped, known modes renamed, the
+/// rest kept verbatim, joined with `+` (`"none,draft-mtp,ngram-mod"` → `MTP+ngram`). `None` when
+/// nothing but `none` is left.
+pub fn spec_label(types: &str) -> Option<String> {
+    let parts: Vec<&str> = types
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != "none")
+        .map(|t| match t {
+            "draft-mtp" => "MTP",
+            "draft-dspark" => "DSpark",
+            "ngram-mod" => "ngram",
+            other => other,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("+"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -311,6 +356,57 @@ mod tests {
         assert_eq!(s.cache_hit_rate(), Some(0.25));
         let p = s.progress().unwrap();
         assert!((p - 87.0 / 250.0).abs() < 1e-9);
+    }
+
+    /// Captured live from MiniCPM5-2B-Q8_0 on :11437 at b12858, 2026-11-30: a chat request with no
+    /// `max_tokens`, mid-generation. `n_remain` stays -1 for the whole request. `params` trimmed
+    /// to the one key read plus a neighbor.
+    const UNLIMITED_DSPARK_SLOTS: &str = r#"[
+        {"id": 0, "n_ctx": 131072, "speculative": true, "is_processing": true,
+         "id_task": 0, "n_prompt_tokens": 114, "n_prompt_tokens_processed": 26,
+         "n_prompt_tokens_cache": 0,
+         "params": {"seed": 4294967295, "speculative.types": "none,draft-dspark"},
+         "next_token": [{"has_next_token": true, "has_new_line": true, "n_remain": -1, "n_decoded": 81}]},
+        {"id": 1, "n_ctx": 131072, "speculative": true, "is_processing": false}
+    ]"#;
+
+    #[test]
+    fn an_unlimited_request_has_no_progress_but_still_counts_tokens() {
+        let slots: Vec<Slot> = serde_json::from_str(UNLIMITED_DSPARK_SLOTS).unwrap();
+        let s = &slots[0];
+        // Clamping -1 to 0 made this 81 / 81 = 100 %.
+        assert_eq!(s.progress(), None);
+        assert_eq!(s.decoded(), Some(81));
+    }
+
+    #[test]
+    fn a_limited_request_that_has_finished_reads_complete() {
+        let json = r#"[{"id":0,"n_ctx":4096,"speculative":false,"is_processing":true,
+            "next_token":[{"n_remain":0,"n_decoded":250}]}]"#;
+        let slots: Vec<Slot> = serde_json::from_str(json).unwrap();
+        assert_eq!(slots[0].progress(), Some(1.0));
+    }
+
+    #[test]
+    fn the_drafter_label_comes_from_the_slot_params() {
+        let slots: Vec<Slot> = serde_json::from_str(UNLIMITED_DSPARK_SLOTS).unwrap();
+        assert_eq!(slots[0].spec_label().as_deref(), Some("DSpark"));
+        // A never-used slot has no params, so it can't say.
+        assert_eq!(slots[1].spec_label(), None);
+        // The residue slot carries params without the key: unknown, not an error.
+        let idle: Vec<Slot> = serde_json::from_str(IDLE_SLOT_WITH_RESIDUE).unwrap();
+        assert_eq!(idle[0].spec_label(), None);
+    }
+
+    #[test]
+    fn spec_labels_rename_known_modes_and_keep_the_rest() {
+        assert_eq!(spec_label("none,draft-mtp").as_deref(), Some("MTP"));
+        assert_eq!(spec_label("none,draft-dspark").as_deref(), Some("DSpark"));
+        assert_eq!(spec_label("none,ngram-mod").as_deref(), Some("ngram"));
+        assert_eq!(spec_label("none,draft-mtp,ngram-mod").as_deref(), Some("MTP+ngram"));
+        assert_eq!(spec_label("none,draft-eagle3").as_deref(), Some("draft-eagle3"));
+        assert_eq!(spec_label("none"), None);
+        assert_eq!(spec_label(""), None);
     }
 
     #[test]
