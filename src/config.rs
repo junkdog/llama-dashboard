@@ -27,6 +27,12 @@ poll_interval_ms = 1000
 bucket_ms = 2000
 history   = 120
 
+# The GPU strip: busy, SCLK, power, temperature and GTT, read from amdgpu sysfs. Auto-detected as
+# the first /sys/class/drm/card* with a gpu_busy_percent; name one to pin it, or "off" to hide
+# the strip. Its alarm flags a GPU pegged above 90 % for 10 s while no dispatcher is serving or
+# loading anything (the ROCm idle-peg with two resident HIP processes).
+# gpu = "card1"
+
 # One [[server]] block per dispatcher. Defining any block replaces this list wholesale. `name`
 # and `url` are required; `timeout_ms` defaults to 20000. It has to be far longer than the poll
 # interval: llama-server only services /slots and /metrics between physical batches, so a prefill
@@ -93,6 +99,8 @@ pub struct Config {
     pub bucket_ms: u64,
     /// Ring-buffer depth backing each sparkline, in buckets.
     pub history: usize,
+    /// The DRM card to read GPU telemetry from (`"card1"`), `"off"`, or `None` to auto-detect.
+    pub gpu: Option<String>,
     /// The dispatchers to poll. `[[server]]` in TOML.
     #[serde(rename = "server")]
     pub servers: Vec<ServerConfig>,
@@ -120,6 +128,7 @@ impl Default for Config {
             poll_interval_ms: default_poll_interval_ms(),
             bucket_ms: default_bucket_ms(),
             history: default_history(),
+            gpu: None,
             servers: vec![
                 ServerConfig {
                     name: "rocm".to_string(),
@@ -341,6 +350,13 @@ mod tests {
             let expanded = mk("unix:%t/loom/loom.sock").unix_socket().unwrap().unwrap();
             assert_eq!(expanded, runtime.join("loom/loom.sock"));
         }
+    }
+
+    #[test]
+    fn the_gpu_card_is_auto_detected_unless_named() {
+        assert_eq!(Config::from_toml_str("").unwrap().gpu, None);
+        assert_eq!(Config::from_toml_str("gpu = \"card1\"\n").unwrap().gpu.as_deref(), Some("card1"));
+        assert_eq!(Config::from_toml_str("gpu = \"off\"\n").unwrap().gpu.as_deref(), Some("off"));
     }
 
     #[test]

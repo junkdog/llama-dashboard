@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::config::{Backend, Config, ServerConfig};
+use crate::gpu::GpuSample;
 use crate::client::Unloaded;
 use crate::loom::{self, LoomSample};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
@@ -30,9 +31,33 @@ pub struct App {
     /// Rendered body height, published by the UI each frame so scrolling can be clamped.
     pub content_height: u16,
     pub viewport_height: u16,
+    /// The GPU strip. `None` until a sample with anything readable in it lands, and for good when
+    /// there is no card to read.
+    pub gpu: Option<GpuState>,
     /// Shared by every trace, so one column is the same instant in every pane.
     grid: Grid,
 }
+
+/// The latest GPU read and the alarm built on top of it.
+pub struct GpuState {
+    pub sample: GpuSample,
+    /// When the current run of "pegged while nothing is serving" reads began.
+    pegged_since: Option<Instant>,
+    /// How long that run has lasted, once it has lasted [`PEG_HOLD`]. This is the alarm.
+    pub pegged_for: Option<Duration>,
+}
+
+/// Busy share at or above which an idle GPU counts as pegged. The ROCm bug reads a flat 100 %; a
+/// genuinely idle GPU sits at 1–2 %.
+pub const PEG_BUSY: u8 = 90;
+/// How long the GPU has to stay pegged with nothing serving before it is flagged. The bug is a
+/// persistent state, minutes long, so a generous hold costs nothing — and it outlasts the blind
+/// spots: a request that starts between two scrapes, or a prefill batch holding a dispatcher's
+/// endpoints for up to 8 s on an older build.
+pub const PEG_HOLD: Duration = Duration::from_secs(10);
+/// GPU reads a dispatcher may go without a completed poll and still count as seen. Past this its
+/// poll is overdue, which means it is blocked serving something: not quiet.
+const STALE_READS: u32 = 3;
 
 pub struct ServerState {
     pub name: String,
@@ -42,7 +67,11 @@ pub struct ServerState {
     pub health: Health,
     /// Every real id in the inventory, loaded or not — the `1/5` in the status chip.
     pub total_models: usize,
+    /// Inventory entries in `loading` on the last poll.
+    pub loading: usize,
     pub models: Vec<ModelState>,
+    /// GPU reads since this dispatcher's last completed poll; see [`STALE_READS`].
+    reads_unseen: u32,
 }
 
 /// What, if anything, is drawn over the body. Only ever one at a time; nothing nests.
@@ -199,6 +228,7 @@ impl App {
             scroll: 0,
             content_height: 0,
             viewport_height: 0,
+            gpu: None,
             grid: Grid::new(
                 Instant::now(),
                 Duration::from_millis(cfg.bucket_ms),
@@ -218,6 +248,8 @@ impl App {
             Err(e) => Health::Down(e),
         };
         server.total_models = snap.total_models;
+        server.loading = snap.loading;
+        server.reads_unseen = 0;
 
         let mut carried: Vec<ModelState> = Vec::new();
         for scrape in snap.models {
@@ -365,6 +397,30 @@ impl App {
             self.notice = None;
         }
     }
+
+    /// Fold in a GPU read taken at `at`, and decide the alarm.
+    ///
+    /// The alarm is the ROCm idle-peg (two resident HIP processes hold the GPU at 100 % / 2900 MHz
+    /// with nothing to do): busy at or above [`PEG_BUSY`] on every read for [`PEG_HOLD`] while no
+    /// dispatcher is serving, loading or overdue. It is a hint, not a verdict — a standalone probe
+    /// or any other GPU client reads exactly the same from here.
+    pub fn apply_gpu(&mut self, sample: GpuSample, at: Instant) {
+        for s in &mut self.servers {
+            s.reads_unseen = s.reads_unseen.saturating_add(1);
+        }
+        if sample.is_empty() {
+            self.gpu = None;
+            return;
+        }
+        let pegged = sample.busy.is_some_and(|b| b >= PEG_BUSY)
+            && self.servers.iter().all(ServerState::is_quiet);
+        let prior = self.gpu.as_ref().and_then(|g| g.pegged_since);
+        let pegged_since = pegged.then(|| prior.unwrap_or(at));
+        let pegged_for = pegged_since
+            .map(|since| at.saturating_duration_since(since))
+            .filter(|d| *d >= PEG_HOLD);
+        self.gpu = Some(GpuState { sample, pegged_since, pegged_for });
+    }
 }
 
 impl ServerState {
@@ -375,8 +431,19 @@ impl ServerState {
             kind: cfg.kind,
             health: Health::Unknown,
             total_models: 0,
+            loading: 0,
             models: Vec::new(),
+            reads_unseen: 0,
         }
+    }
+
+    /// Nothing on this dispatcher is using the GPU, as far as it can be seen: it has answered
+    /// recently, nothing is loading, and no model is mid-request or blocking its endpoints.
+    fn is_quiet(&self) -> bool {
+        self.health != Health::Unknown
+            && self.reads_unseen <= STALE_READS
+            && self.loading == 0
+            && self.models.iter().all(|m| !m.processing && !m.stalled)
     }
 
     pub fn loaded_count(&self) -> usize {
@@ -863,6 +930,7 @@ mod tests {
                 index: 0,
                 health: Ok(()),
                 total_models: 5,
+                loading: 0,
                 models: vec![ModelScrape {
                     id: "m".to_string(),
                     at: self.base + Duration::from_secs(self.n),
@@ -894,6 +962,7 @@ mod tests {
                 index,
                 health: Ok(()),
                 total_models: 1,
+                loading: 0,
                 models: vec![ModelScrape {
                     id: "inkling".to_string(),
                     at: self.base + Duration::from_secs(self.n),
@@ -1328,7 +1397,7 @@ mod tests {
         assert_eq!(t.app.servers[0].loaded_count(), 1);
         assert_eq!(t.app.servers[0].health, Health::Up);
 
-        t.app.apply(ServerSnapshot { index: 0, health: Ok(()), total_models: 5, models: Vec::new() });
+        t.app.apply(ServerSnapshot { index: 0, health: Ok(()), total_models: 5, loading: 0, models: Vec::new() });
         assert_eq!(t.app.servers[0].loaded_count(), 0);
         assert_eq!(t.app.servers[0].total_models, 5);
 
@@ -1336,6 +1405,7 @@ mod tests {
             index: 0,
             health: Err("connection refused".to_string()),
             total_models: 0,
+            loading: 0,
             models: Vec::new(),
         });
         assert!(matches!(t.app.servers[0].health, Health::Down(_)));
@@ -1392,6 +1462,7 @@ mod tests {
             index: 99,
             health: Ok(()),
             total_models: 1,
+            loading: 0,
             models: vec![ModelScrape {
                 id: "m".to_string(),
                 at: Instant::now(),
@@ -1416,6 +1487,7 @@ mod tests {
             index,
             health: Ok(()),
             total_models: 9,
+            loading: 0,
             models: ids
                 .iter()
                 .map(|id| ModelScrape {
@@ -1520,5 +1592,121 @@ mod tests {
         assert_eq!(app.outbox.len(), 1);
         assert_eq!(app.outbox[0].server, 1);
         assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Pending);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // GPU
+    // ------------------------------------------------------------------------------------------
+
+    fn gpu(busy: u8) -> GpuSample {
+        GpuSample { card: "card1".into(), busy: Some(busy), ..Default::default() }
+    }
+
+    /// Every default dispatcher has answered with nothing resident.
+    fn quiet_app() -> App {
+        let mut app = App::new(&Config::default());
+        for i in 0..app.servers.len() {
+            app.apply(snapshot(i, &[]));
+        }
+        app
+    }
+
+    /// One GPU read a second, re-polling every dispatcher in between unless `poll` says not to.
+    fn feed(app: &mut App, base: Instant, secs: std::ops::Range<u64>, busy: u8, poll: bool) {
+        for s in secs {
+            if poll {
+                for i in 0..app.servers.len() {
+                    let ids: Vec<String> =
+                        app.servers[i].models.iter().map(|m| m.id.clone()).collect();
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    app.apply(snapshot(i, &ids));
+                }
+            }
+            app.apply_gpu(gpu(busy), base + Duration::from_secs(s));
+        }
+    }
+
+    fn alarm(app: &App) -> Option<Duration> {
+        app.gpu.as_ref().and_then(|g| g.pegged_for)
+    }
+
+    #[test]
+    fn a_gpu_pegged_while_nothing_serves_is_flagged_after_the_hold() {
+        let mut app = quiet_app();
+        let t0 = Instant::now();
+        feed(&mut app, t0, 0..10, 100, true);
+        assert_eq!(alarm(&app), None, "9 s pegged is inside the hold");
+        feed(&mut app, t0, 10..12, 100, true);
+        assert_eq!(alarm(&app), Some(Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn one_read_below_the_threshold_restarts_the_hold() {
+        let mut app = quiet_app();
+        let t0 = Instant::now();
+        feed(&mut app, t0, 0..9, 100, true);
+        feed(&mut app, t0, 9..10, 2, true);
+        feed(&mut app, t0, 10..20, 100, true);
+        assert_eq!(alarm(&app), None, "the hold restarted at 10 s");
+        feed(&mut app, t0, 20..21, 100, true);
+        assert_eq!(alarm(&app), Some(PEG_HOLD));
+    }
+
+    #[test]
+    fn a_busy_gpu_with_a_request_in_flight_is_not_an_alarm() {
+        let mut app = quiet_app();
+        let mut snap = snapshot(0, &["m"]);
+        snap.models[0].slots = Some(vec![busy(0, 10, 100)]);
+        app.apply(snap);
+        assert!(app.servers[0].models[0].processing);
+        // No re-polls: the busy model stays busy, and nothing goes stale inside STALE_READS...
+        let t0 = Instant::now();
+        for s in 0..3 {
+            app.apply_gpu(gpu(100), t0 + Duration::from_secs(s * 5));
+        }
+        assert!(app.gpu.as_ref().unwrap().pegged_since.is_none());
+    }
+
+    #[test]
+    fn a_loading_model_or_an_overdue_poll_is_not_quiet() {
+        let t0 = Instant::now();
+
+        let mut app = quiet_app();
+        let mut snap = snapshot(0, &[]);
+        snap.loading = 1;
+        app.apply(snap);
+        feed(&mut app, t0, 0..20, 100, false);
+        assert_eq!(alarm(&app), None, "a model being loaded explains the GPU");
+
+        // A dispatcher that stops answering is blocked on something — most likely a prefill
+        // batch on an older build. Its last poll said idle, but that is no longer known.
+        let mut app = quiet_app();
+        feed(&mut app, t0, 0..20, 100, false);
+        assert_eq!(alarm(&app), None);
+        assert!(app.servers.iter().all(|s| !s.is_quiet()));
+    }
+
+    #[test]
+    fn a_dispatcher_that_has_not_answered_yet_is_not_quiet() {
+        let mut app = App::new(&Config::default());
+        app.apply(snapshot(0, &[]));
+        app.apply(snapshot(1, &[]));
+        // Server 2 has never reported.
+        let t0 = Instant::now();
+        for s in 0..20 {
+            app.apply(snapshot(0, &[]));
+            app.apply(snapshot(1, &[]));
+            app.apply_gpu(gpu(100), t0 + Duration::from_secs(s));
+        }
+        assert_eq!(alarm(&app), None);
+    }
+
+    #[test]
+    fn an_unreadable_sample_hides_the_strip() {
+        let mut app = quiet_app();
+        app.apply_gpu(gpu(1), Instant::now());
+        assert!(app.gpu.is_some());
+        app.apply_gpu(GpuSample { card: "card1".into(), ..Default::default() }, Instant::now());
+        assert!(app.gpu.is_none());
     }
 }

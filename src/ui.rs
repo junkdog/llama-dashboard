@@ -14,7 +14,9 @@ use ratatui::widgets::{
     Block, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::app::{App, Health, LoomState, ModelState, NoticeKind, Overlay, ServerState};
+use crate::app::{
+    App, GpuState, Health, LoomState, ModelState, NoticeKind, Overlay, ServerState,
+};
 use crate::models::Slot;
 use crate::theme;
 
@@ -59,8 +61,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    // The GPU line takes a row of its own: on the chips row it would crowd out the dispatchers
+    // and the notice. Whether it is there is settled by the first read and doesn't flicker after.
+    let header_rows = 2 + u16::from(app.gpu.is_some());
     let [chips, body] =
-        inner.layout(&Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]));
+        inner.layout(&Layout::vertical([Constraint::Length(header_rows), Constraint::Fill(1)]));
 
     // The scrollbar gutter is reserved unconditionally. Claiming it only when the content
     // overflows would reflow every line the moment a model loads, and drawing the bar over the
@@ -140,7 +145,85 @@ fn chip_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             Style::default().fg(color),
         ));
     }
-    vec![Line::from(spans), rule(width)]
+    let mut lines = vec![Line::from(spans)];
+    if let Some(gpu) = &app.gpu {
+        lines.push(gpu_line(gpu, width as usize));
+    }
+    lines.push(rule(width));
+    lines
+}
+
+/// `gpu 87% · 2900 MHz · 64 W · 41°C · GTT 36.0/124 GiB · VRAM 441/512 MiB`, plus the idle-peg
+/// alarm as a red badge.
+///
+/// Fields that don't fit are dropped least useful first: VRAM (a 512 MiB carve-out on a UMA part
+/// says little), then temperature, power, clock and last GTT. Busy and the alarm always stay.
+fn gpu_line(gpu: &GpuState, width: usize) -> Line<'static> {
+    let s = &gpu.sample;
+    let alarm = gpu.pegged_for.is_some();
+    // (drop rank — higher goes first, text, style), in display order.
+    let mut fields: Vec<(u8, String, Style)> = Vec::new();
+    if let Some(b) = s.busy {
+        let style = if alarm { Style::default().fg(theme::RED) } else { theme::value() };
+        fields.push((0, format!("{b}%"), style));
+    }
+    if let Some(mhz) = s.sclk_mhz {
+        fields.push((3, format!("{mhz} MHz"), theme::value()));
+    }
+    if let Some(w) = s.power_w {
+        fields.push((4, format!("{w:.0} W"), theme::value()));
+    }
+    if let Some(c) = s.temp_c {
+        fields.push((5, format!("{c:.0}°C"), theme::value()));
+    }
+    if let Some((used, total)) = s.gtt {
+        fields.push((1, format!("GTT {}", fmt_used_of(used, total)), theme::value()));
+    }
+    if let Some((used, total)) = s.vram {
+        fields.push((6, format!("VRAM {}", fmt_used_of(used, total)), theme::value()));
+    }
+
+    const LABEL: &str = "gpu ";
+    const SEP: &str = " · ";
+    let badge =
+        gpu.pegged_for.map(|d| format!(" GPU busy, nothing serving {}s ", d.as_secs()));
+    let used = |fields: &[(u8, String, Style)]| {
+        LABEL.len()
+            + fields.iter().map(|(_, t, _)| t.chars().count()).sum::<usize>()
+            + SEP.chars().count() * fields.len().saturating_sub(1)
+            + badge.as_ref().map_or(0, |b| 2 + b.chars().count())
+    };
+    while used(&fields) > width {
+        let droppable = fields.iter().enumerate().filter(|(_, f)| f.0 > 0);
+        let Some((i, _)) = droppable.max_by_key(|(_, f)| f.0) else {
+            break;
+        };
+        fields.remove(i);
+    }
+
+    let mut spans = vec![Span::styled(LABEL, theme::label())];
+    for (i, (_, text, style)) in fields.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(SEP, theme::dim()));
+        }
+        spans.push(Span::styled(text, style));
+    }
+    if let Some(b) = badge {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(b, Style::default().fg(theme::BG).bg(theme::RED)));
+    }
+    Line::from(spans)
+}
+
+/// `36.0/124 GiB`, or `441/512 MiB` when the total is under a GiB.
+fn fmt_used_of(used: u64, total: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if total as f64 >= GIB {
+        format!("{:.1}/{:.0} GiB", used as f64 / GIB, total as f64 / GIB)
+    } else {
+        format!("{:.0}/{:.0} MiB", used as f64 / MIB, total as f64 / MIB)
+    }
 }
 
 fn rule(width: u16) -> Line<'static> {
@@ -919,6 +1002,7 @@ mod tests {
     // ── rendering smoke tests ────────────────────────────────────────────────────────────
 
     use crate::config::Config;
+    use crate::gpu::GpuSample;
     use crate::metrics::Sample;
     use crate::models::{ModelMeta, Props};
     use crate::scrape::{ModelScrape, ServerSnapshot};
@@ -952,6 +1036,7 @@ mod tests {
                 index: 0,
                 health: Ok(()),
                 total_models: 5,
+                loading: 0,
                 models: vec![ModelScrape {
                     id: "qwen3.6-35B-A3B-UD-Q8_K_XL".to_string(),
                     at: base + Duration::from_secs(u64::from(tick) + 1),
@@ -987,7 +1072,7 @@ mod tests {
             });
         }
         // Second dispatcher up with nothing resident.
-        app.apply(ServerSnapshot { index: 1, health: Ok(()), total_models: 22, models: Vec::new() });
+        app.apply(ServerSnapshot { index: 1, health: Ok(()), total_models: 22, loading: 0, models: Vec::new() });
         app
     }
 
@@ -1044,6 +1129,7 @@ mod tests {
                 index: 1,
                 health: Ok(()),
                 total_models: 22,
+                loading: 0,
                 models: vec![ModelScrape {
                     id: "MiniCPM5-2B-Q8_0".to_string(),
                     at: base + Duration::from_secs(u64::from(tick) + 1),
@@ -1136,6 +1222,7 @@ mod tests {
                 index: 2,
                 health: Ok(()),
                 total_models: 1,
+                loading: 0,
                 models: vec![ModelScrape {
                     id: "thinkingmachines/Inkling-2-Mini".to_string(),
                     at: base + Duration::from_secs(u64::from(tick) + 1),
@@ -1246,6 +1333,7 @@ mod tests {
             health: Err("error sending request for url (http://127.0.0.1:11435/health):                          tcp connect error: Connection refused (os error 111)"
                 .to_string()),
             total_models: 0,
+            loading: 0,
             models: Vec::new(),
         });
         let out = draw(&mut app, 78, 14);
@@ -1299,6 +1387,7 @@ mod tests {
             index: 1,
             health: Ok(()),
             total_models: 22,
+            loading: 0,
             models: vec![ModelScrape {
                 id: "LFM2.5-2.6B-Q8_0".to_string(),
                 at: Instant::now(),
@@ -1330,6 +1419,65 @@ mod tests {
         assert!(out.contains("busy 1"));
         assert!(out.contains("idle"));
         assert!(out.contains("Esc cancel"));
+    }
+
+    /// `card1` as read on 2026-11-30, with the busy share swapped in.
+    fn gpu_sample(busy: u8) -> GpuSample {
+        GpuSample {
+            card: "card1".into(),
+            busy: Some(busy),
+            sclk_mhz: Some(2900),
+            power_w: Some(64.2),
+            temp_c: Some(41.0),
+            gtt: Some((38_652_542_976, 133_143_986_176)),
+            vram: Some((460_558_336, 536_870_912)),
+        }
+    }
+
+    #[test]
+    fn the_gpu_strip_sits_under_the_chips_once_a_read_lands() {
+        let mut app = populated_app();
+        let before = draw(&mut app, 120, 20);
+        assert!(!before.contains("gpu "), "no strip before the first read:\n{before}");
+
+        app.apply_gpu(gpu_sample(87), Instant::now());
+        let out = draw(&mut app, 120, 20);
+        println!("\n{out}\n");
+        let line = out.lines().nth(2).unwrap();
+        assert!(
+            line.contains("gpu 87% · 2900 MHz · 64 W · 41°C · GTT 36.0/124 GiB · VRAM 439/512 MiB"),
+            "{line}"
+        );
+        assert!(!out.contains("nothing serving"));
+        // The rule moves down a row rather than the strip overwriting it.
+        assert!(out.lines().nth(3).is_some_and(|l| l.contains('─')), "{out}");
+    }
+
+    #[test]
+    fn a_narrow_strip_keeps_busy_gtt_and_the_alarm() {
+        let mut app = App::new(&Config::default());
+        let t0 = Instant::now();
+        for s in 0..=10 {
+            // Every dispatcher answers each second with nothing resident.
+            for i in 0..app.servers.len() {
+                app.apply(ServerSnapshot {
+                    index: i,
+                    health: Ok(()),
+                    total_models: 1,
+                    loading: 0,
+                    models: Vec::new(),
+                });
+            }
+            app.apply_gpu(gpu_sample(100), t0 + Duration::from_secs(s));
+        }
+        let out = draw(&mut app, 64, 12);
+        println!("\n{out}\n");
+        let line = out.lines().nth(2).unwrap();
+        assert!(line.contains("gpu 100%"), "{line}");
+        assert!(line.contains("GTT 36.0/124 GiB"), "{line}");
+        assert!(line.contains("GPU busy, nothing serving 10s"), "{line}");
+        // VRAM goes first, then temperature, power and the clock.
+        assert!(!line.contains("VRAM") && !line.contains("°C"), "{line}");
     }
 
     #[test]

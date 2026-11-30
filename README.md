@@ -10,6 +10,7 @@ There is no way to *load* one, by design, and loom models are never written to a
 ```
 ┌ llama-dashboard ─────────────────────────────────────────────── b10327-69bf64379 ┐
 │ ● rocm :11435 1/5   ● vulkan :11437 1/21                                         │
+│ gpu 63% · 2131 MHz · 54 W · 37°C · GTT 36.0/124 GiB · VRAM 432/512 MiB           │
 │ ──────────────────────────────────────────────────────────────────────────────── │
 │ ▏rocm · qwen3.6-35B-A3B-UD-Q8_K_XL  Q8_0                     36.4 GiB · 256K ctx │
 │   decode                             ╌▇▇█▇█▇▆█▇▆▇   20.9 tok/s                   │
@@ -50,6 +51,7 @@ llama-dashboard --print-default-config > ~/.config/llama-dashboard.toml
 poll_interval_ms = 1000     # scrape cadence per dispatcher
 bucket_ms        = 2000     # wall-clock width of one sparkline cell
 history          = 120      # cells per sparkline (4 minutes at the default bucket width)
+gpu              = "card1"  # GPU strip card; auto-detected when absent, "off" hides it
 
 [[server]]
 name = "rocm"
@@ -69,6 +71,10 @@ kind = "loom"               # default "llama"
 Defining any `[[server]]` replaces the built-in list wholesale. `url` also takes `unix:<path>` to
 dial a server's unix socket directly, with `%t` for `$XDG_RUNTIME_DIR` as in systemd units — e.g.
 `unix:%t/loom/loom.sock`.
+
+The GPU strip reads amdgpu's sysfs files under `/sys/class/drm/<card>/device/`, so it needs no
+config on an AMD box: without `gpu` it takes the first card that has a `gpu_busy_percent`, and it
+is simply absent when there is none.
 
 ## Keys
 
@@ -98,7 +104,20 @@ the next scrape.
 
 ## What it shows
 
-Per loaded model, on every configured dispatcher:
+Under the dispatcher chips, when an amdgpu card is readable, one GPU line for the whole box:
+
+- **busy, SCLK, power, temperature** from `gpu_busy_percent` and the card's hwmon.
+- **GTT** used/total: on a UMA part (a 512 MiB VRAM carve-out) GTT is where the models live, so
+  it is the headroom that decides whether another dispatcher's models still fit. VRAM is shown
+  too, but dropped first on a narrow terminal.
+- **`GPU busy, nothing serving 12s`**, a red badge when busy stays at 90 % or more for 10 s while
+  no dispatcher has a request in flight, a model loading, or a poll overdue. That is the ROCm
+  idle-peg (two resident HIP processes hold the GPU at 100 % / 2900 MHz with nothing to do), which
+  otherwise only shows up by reading `gpu_busy_percent` by hand. It is a hint, not a verdict:
+  a standalone probe or any other GPU client looks exactly the same from here. A real decode
+  pegs the GPU at 100 % / 2900 MHz too, which is why the gate matters.
+
+Then per loaded model, on every configured dispatcher:
 
 - **decode / prefill tok/s** — measured live from `/slots` while a request is in flight, and from
   the exact `/metrics` counters once it completes. The `llamacpp:*_tokens_seconds` gauges are

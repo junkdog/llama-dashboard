@@ -14,7 +14,7 @@ use crate::client::{Scraped, ServerClient};
 use crate::config::{Backend, ServerConfig};
 use crate::loom::{self, LoomSample};
 use crate::metrics::Sample;
-use crate::models::{LoomModelEntry, ModelEntry, Props, Slot};
+use crate::models::{LoomModelEntry, ModelEntry, Props, Slot, Status};
 
 /// Shared control surface for the scraper threads: pause, force-refresh, shutdown.
 #[derive(Default)]
@@ -40,6 +40,26 @@ impl Control {
         self.quit.store(true, Ordering::Relaxed);
         self.refresh();
     }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn is_quit(&self) -> bool {
+        self.quit.load(Ordering::Relaxed)
+    }
+
+    /// Sleep until `deadline` in short steps, so pause, refresh and quit stay responsive.
+    pub fn sleep_until(&self, deadline: Instant) {
+        const STEP: Duration = Duration::from_millis(50);
+        let seen = self.refresh.load(Ordering::Relaxed);
+        while Instant::now() < deadline {
+            thread::sleep(STEP.min(deadline.saturating_duration_since(Instant::now())));
+            if self.is_quit() || self.refresh.load(Ordering::Relaxed) != seen {
+                return;
+            }
+        }
+    }
 }
 
 /// A completed poll of one dispatcher.
@@ -49,6 +69,9 @@ pub struct ServerSnapshot {
     pub health: Result<(), String>,
     /// Every real id in the inventory (`DEFAULT` already dropped), loaded or not.
     pub total_models: usize,
+    /// Inventory entries in `loading`. Never scraped; counted so the GPU alarm can tell a model
+    /// being uploaded from a GPU that is busy with nothing.
+    pub loading: usize,
     pub models: Vec<ModelScrape>,
 }
 
@@ -114,6 +137,7 @@ fn scrape_loop(
                 index,
                 health: Err(format!("{e:#}")),
                 total_models: 0,
+                loading: 0,
                 models: Vec::new(),
             });
             return;
@@ -124,14 +148,14 @@ fn scrape_loop(
     // and dropped when it leaves — not re-fetched every tick.
     let mut props_cache: Vec<(String, Props)> = Vec::new();
 
-    while !control.quit.load(Ordering::Relaxed) {
+    while !control.is_quit() {
         // The deadline is measured from the *start* of the tick, not from when the poll returns.
         // A busy model can hold its endpoints for seconds, and sleeping a full interval on top of
         // that stretched the period to `poll + interval` — enough for one dispatcher's trace to
         // fall visibly behind another's over the same wall-clock. An overrunning poll simply
         // re-ticks immediately, so the thread paces itself to whatever the server can serve.
         let deadline = Instant::now() + interval;
-        if !control.paused.load(Ordering::Relaxed) {
+        if !control.is_paused() {
             let snapshot = match cfg.kind {
                 Backend::Llama => poll_once(index, &client, &mut props_cache),
                 Backend::Loom => poll_loom(index, &client),
@@ -140,21 +164,7 @@ fn scrape_loop(
                 return; // UI is gone.
             }
         }
-        sleep_until_tick(control, deadline);
-    }
-}
-
-/// Sleep out the rest of the tick in short steps so pause, refresh and quit stay responsive.
-fn sleep_until_tick(control: &Control, deadline: Instant) {
-    const STEP: Duration = Duration::from_millis(50);
-    let seen = control.refresh.load(Ordering::Relaxed);
-    while Instant::now() < deadline {
-        thread::sleep(STEP.min(deadline.saturating_duration_since(Instant::now())));
-        if control.quit.load(Ordering::Relaxed)
-            || control.refresh.load(Ordering::Relaxed) != seen
-        {
-            return;
-        }
+        control.sleep_until(deadline);
     }
 }
 
@@ -168,6 +178,7 @@ fn poll_once(
             index,
             health: Err(format!("{e:#}")),
             total_models: 0,
+            loading: 0,
             models: Vec::new(),
         };
     }
@@ -179,11 +190,13 @@ fn poll_once(
                 index,
                 health: Err(format!("{e:#}")),
                 total_models: 0,
+                loading: 0,
                 models: Vec::new(),
             };
         }
     };
     let total_models = inventory.len();
+    let loading = inventory.iter().filter(|m| m.status.value == Status::Loading).count();
 
     // Only loaded ids are touched. Scraping the rest would be pointless traffic at best, and the
     // whole autoload footgun at worst.
@@ -216,7 +229,7 @@ fn poll_once(
     // Drop entries for models that are no longer loaded, so the cache can't grow without bound.
     props_cache.retain(|(id, _)| models.iter().any(|m| &m.id == id));
 
-    ServerSnapshot { index, health: Ok(()), total_models, models }
+    ServerSnapshot { index, health: Ok(()), total_models, loading, models }
 }
 
 fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
@@ -289,6 +302,7 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
         index,
         health: Err(format!("{e:#}")),
         total_models: 0,
+        loading: 0,
         models: Vec::new(),
     };
     if let Err(e) = client.health() {
@@ -301,7 +315,7 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
     let total_models = inventory.len();
     let ready: Vec<_> = inventory.into_iter().filter(LoomModelEntry::is_ready).collect();
     if ready.is_empty() {
-        return ServerSnapshot { index, health: Ok(()), total_models, models: Vec::new() };
+        return ServerSnapshot { index, health: Ok(()), total_models, loading: 0, models: Vec::new() };
     }
 
     let read = client.loom_metrics();
@@ -337,5 +351,5 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
             }
         })
         .collect();
-    ServerSnapshot { index, health: Ok(()), total_models, models }
+    ServerSnapshot { index, health: Ok(()), total_models, loading: 0, models }
 }

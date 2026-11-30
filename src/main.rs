@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use ratatui::crossterm::event as term_event;
@@ -24,6 +24,7 @@ mod app;
 mod client;
 mod config;
 mod event;
+mod gpu;
 mod loom;
 mod metrics;
 mod models;
@@ -82,6 +83,16 @@ fn run() -> Result<()> {
     // cadences.
     let (unloader, unloaded) = Unloader::new(&cfg);
 
+    // GPU telemetry, on its own channel for the same reason: sysfs reads share nothing with a
+    // dispatcher poll. `None` when there is no card to read; the strip then never appears.
+    let (gpu_tx, gpu_rx) = mpsc::channel();
+    let gpu_handle = gpu::spawn(
+        cfg.gpu.as_deref(),
+        &control,
+        Duration::from_millis(cfg.poll_interval_ms),
+        gpu_tx,
+    );
+
     let mut app = App::new(&cfg);
     let res = ratatui::run(|terminal| -> Result<()> {
         while !app.should_quit {
@@ -93,6 +104,9 @@ fn run() -> Result<()> {
             }
             while let Ok(done) = unloaded.try_recv() {
                 app.apply_unload(&done);
+            }
+            while let Ok(sample) = gpu_rx.try_recv() {
+                app.apply_gpu(sample, Instant::now());
             }
 
             if term_event::poll(TICK)?
@@ -110,7 +124,7 @@ fn run() -> Result<()> {
     });
 
     control.quit();
-    for h in handles {
+    for h in handles.into_iter().chain(gpu_handle) {
         let _ = h.join();
     }
     res
