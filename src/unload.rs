@@ -112,9 +112,9 @@ mod tests {
 
     #[test]
     fn a_loom_target_is_refused_without_dialling() {
-        // The default config's third server is loom-serve on loopback. Nothing may be sent to it:
+        // The fixture's third server is loom-serve on loopback. Nothing may be sent to it:
         // the outcome comes back synchronously, from this thread, as a refusal.
-        let cfg = Config::default();
+        let cfg = Config::fixture();
         let loom = cfg.servers.iter().position(|s| s.kind == Backend::Loom).unwrap();
         let (unloader, rx) = Unloader::new(&cfg);
         unloader.spawn(

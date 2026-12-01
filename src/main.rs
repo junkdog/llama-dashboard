@@ -61,7 +61,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let cfg = Config::load(args.config.as_ref())?;
+    let (cfg, created) = Config::load(args.config.as_ref())?;
     if cfg.servers.is_empty() {
         bail!("no servers configured; see --print-default-config");
     }
@@ -94,6 +94,9 @@ fn run() -> Result<()> {
     );
 
     let mut app = App::new(&cfg);
+    if let Some(path) = &created {
+        app.note_config_created(path);
+    }
     let res = ratatui::run(|terminal| -> Result<()> {
         while !app.should_quit {
             terminal.draw(|frame| ui::render(frame, &mut app))?;
@@ -166,12 +169,12 @@ fn print_usage() {
            llama-dashboard [--config <path>]\n  \
            llama-dashboard --print-default-config\n\n\
          Config is read from $LLAMA_DASHBOARD_CONFIG, else $XDG_CONFIG_HOME/llama-dashboard.toml,\n\
-         else ~/.config/llama-dashboard.toml. With no file at all it polls llama-server on\n\
-         127.0.0.1:11435 and :11437, and loom-serve on :11439.\n\n\
+         else ~/.config/llama-dashboard.toml. With no file there, the first run writes a commented\n\
+         template to that path and polls one llama-server on 127.0.0.1:8080.\n\n\
          Polling is read-only and can never load a model; `u` picks a llama-server model to\n\
          unload.\n\n\
          KEYS: jk/↓↑ scroll · f/b page · g/G top/bottom · p pause · r refresh\n      \
-         u unload · ? help · q quit"
+         u unload · T theme · ? help · q quit"
     );
 }
 

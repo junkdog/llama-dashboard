@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::{App, Overlay};
 use crate::scrape::Control;
+use crate::theme::{THEMES, ThemeId};
 
 pub fn handle(app: &mut App, control: &Arc<Control>, key: KeyEvent) {
     // Ctrl-C is the one key no overlay may swallow. The help overlay used to eat it, which was a
@@ -20,6 +21,7 @@ pub fn handle(app: &mut App, control: &Arc<Control>, key: KeyEvent) {
         Overlay::None => body(app, control, key),
         Overlay::Help => help(app, key),
         Overlay::Picker { cursor } => picker(app, cursor, key),
+        Overlay::Theme { cursor, original } => theme_picker(app, cursor, original, key),
     }
 }
 
@@ -36,8 +38,28 @@ fn body(app: &mut App, control: &Arc<Control>, key: KeyEvent) {
         KeyCode::Char('p') => app.paused = control.toggle_pause(),
         KeyCode::Char('r') => control.refresh(),
         KeyCode::Char('u') => app.open_picker(),
+        KeyCode::Char('T') => app.open_theme_picker(),
         KeyCode::Char('?') => app.overlay = Overlay::Help,
         _ => {}
+    }
+}
+
+/// Moving the cursor applies the theme under it, so the dashboard behind the overlay is the
+/// preview. Enter (or a row's number) keeps it; `Esc`, `q` or `T` puts back the one it opened on.
+fn theme_picker(app: &mut App, cursor: usize, original: ThemeId, key: KeyEvent) {
+    let last = THEMES.len() - 1;
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => app.preview_theme((cursor + 1).min(last), original),
+        KeyCode::Char('k') | KeyCode::Up => app.preview_theme(cursor.saturating_sub(1), original),
+        KeyCode::Char('g') | KeyCode::Home => app.preview_theme(0, original),
+        KeyCode::Char('G') | KeyCode::End => app.preview_theme(last, original),
+        KeyCode::Enter => app.keep_theme(ThemeId::nth(cursor).unwrap_or(original)),
+        KeyCode::Char(c @ '1'..='9') => match ThemeId::nth(c as usize - '1' as usize) {
+            Some(id) => app.keep_theme(id),
+            None => app.overlay = Overlay::Theme { cursor, original },
+        },
+        KeyCode::Esc | KeyCode::Char('q' | 'T') => app.theme = original,
+        _ => app.overlay = Overlay::Theme { cursor, original },
     }
 }
 
@@ -116,7 +138,7 @@ mod tests {
     }
 
     fn fixture() -> (App, Arc<Control>) {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.content_height = 100;
         app.viewport_height = 10;
         (app, Arc::new(Control::default()))
@@ -320,12 +342,71 @@ mod tests {
 
     #[test]
     fn ctrl_c_is_never_swallowed_by_an_overlay() {
-        for overlay in [Overlay::Help, Overlay::Picker { cursor: 0 }] {
+        for overlay in [
+            Overlay::Help,
+            Overlay::Picker { cursor: 0 },
+            Overlay::Theme { cursor: 0, original: ThemeId::default() },
+        ] {
             let (mut app, ctl) = loaded();
             app.overlay = overlay;
             handle(&mut app, &ctl, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
             assert!(app.should_quit);
         }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Theme picker
+    // ------------------------------------------------------------------------------------------
+
+    fn night() -> ThemeId {
+        ThemeId::by_name("tokyonight-night").unwrap()
+    }
+
+    #[test]
+    fn moving_the_theme_cursor_previews_and_enter_keeps_it() {
+        let (mut app, ctl) = fixture();
+        handle(&mut app, &ctl, key('T'));
+        assert_eq!(app.overlay, Overlay::Theme { cursor: 0, original: ThemeId::default() });
+        handle(&mut app, &ctl, key('j'));
+        assert_eq!(app.theme, night(), "the cursor row is live while the picker is open");
+        handle(&mut app, &ctl, key('j')); // clamps at the last theme
+        assert_eq!(app.theme, night());
+        handle(&mut app, &ctl, code(KeyCode::Enter));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.theme, night());
+        // Not the config's theme, so the notice says how to keep it.
+        assert!(app.notice.as_ref().unwrap().text.contains("theme = \"tokyonight-night\""));
+    }
+
+    #[test]
+    fn cancelling_the_theme_picker_restores_the_theme_it_opened_on() {
+        for cancel in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('T')] {
+            let (mut app, ctl) = fixture();
+            handle(&mut app, &ctl, key('T'));
+            handle(&mut app, &ctl, key('G'));
+            assert_eq!(app.theme, night());
+            handle(&mut app, &ctl, code(cancel));
+            assert_eq!(app.overlay, Overlay::None);
+            assert_eq!(app.theme, ThemeId::default(), "{cancel:?} kept the preview");
+            assert!(!app.should_quit, "{cancel:?} quit instead of closing the picker");
+        }
+    }
+
+    #[test]
+    fn a_theme_digit_keeps_that_row_and_one_past_the_end_holds() {
+        let (mut app, ctl) = fixture();
+        handle(&mut app, &ctl, key('T'));
+        handle(&mut app, &ctl, key('9'));
+        assert!(matches!(app.overlay, Overlay::Theme { .. }));
+        handle(&mut app, &ctl, key('2'));
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.theme, night());
+        // Picking the config's own theme back needs no reminder.
+        app.notice = None;
+        handle(&mut app, &ctl, key('T'));
+        handle(&mut app, &ctl, key('1'));
+        assert_eq!(app.theme, ThemeId::default());
+        assert!(app.notice.is_none());
     }
 
     #[test]

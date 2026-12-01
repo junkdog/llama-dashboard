@@ -18,7 +18,7 @@ use crate::app::{
     App, GpuState, Health, LoomState, ModelState, NoticeKind, Overlay, PendingState, ServerState,
 };
 use crate::models::{Phase, Slot};
-use crate::theme;
+use crate::theme::{self, THEMES};
 
 /// Ramp used for both sparklines and bar fills.
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -43,6 +43,8 @@ const RATE_W: usize = 13;
 const REUSE_W: usize = 12;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
+    // First, before any style is built: every `theme::` accessor below reads the active palette.
+    theme::activate(app.theme);
     let area = frame.area();
     frame.render_widget(Block::new().style(theme::base()), area);
 
@@ -52,7 +54,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         .padding(Padding::horizontal(1))
         .title_top(Line::from(" llama-dashboard ").style(theme::title()))
         .title_bottom(
-            Line::from(" q quit · jk scroll · p pause · r refresh · u unload · ? help ")
+            Line::from(" q quit · jk scroll · p pause · r refresh · u unload · T theme · ? help ")
                 .style(theme::dim()),
         );
     if let Some(build) = app.common_build() {
@@ -96,6 +98,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Overlay::None => {}
         Overlay::Help => render_help(frame, area),
         Overlay::Picker { cursor } => render_picker(frame, area, app, *cursor),
+        Overlay::Theme { cursor, .. } => render_theme_picker(frame, area, *cursor),
     }
 }
 
@@ -110,8 +113,8 @@ fn chip_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             spans.push(Span::raw("   "));
         }
         let (dot, style) = match &server.health {
-            Health::Up => ("●", Style::default().fg(theme::GREEN)),
-            Health::Down(_) => ("●", Style::default().fg(theme::RED)),
+            Health::Up => ("●", Style::default().fg(theme::green())),
+            Health::Down(_) => ("●", Style::default().fg(theme::red())),
             Health::Unknown => ("○", theme::dim()),
         };
         spans.push(Span::styled(dot, style));
@@ -130,7 +133,7 @@ fn chip_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         spans.push(Span::raw("   "));
         spans.push(Span::styled(
             "PAUSED",
-            Style::default().fg(theme::BG).bg(theme::YELLOW),
+            Style::default().fg(theme::bg()).bg(theme::yellow()),
         ));
     }
     if let Some(notice) = &app.notice {
@@ -139,9 +142,9 @@ fn chip_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
         let room = (width as usize).saturating_sub(used + 5);
         let (glyph, color) = match notice.kind {
-            NoticeKind::Pending => (STALLED, theme::YELLOW),
-            NoticeKind::Done => (NOTICE_OK, theme::GREEN),
-            NoticeKind::Failed => (NOTICE_FAIL, theme::RED),
+            NoticeKind::Pending => (STALLED, theme::yellow()),
+            NoticeKind::Done => (NOTICE_OK, theme::green()),
+            NoticeKind::Failed => (NOTICE_FAIL, theme::red()),
         };
         spans.push(Span::raw("   "));
         spans.push(Span::styled(
@@ -168,7 +171,7 @@ fn gpu_line(gpu: &GpuState, width: usize) -> Line<'static> {
     // (drop rank — higher goes first, text, style), in display order.
     let mut fields: Vec<(u8, String, Style)> = Vec::new();
     if let Some(b) = s.busy {
-        let style = if alarm { Style::default().fg(theme::RED) } else { theme::value() };
+        let style = if alarm { Style::default().fg(theme::red()) } else { theme::value() };
         fields.push((0, format!("{b}%"), style));
     }
     if let Some(mhz) = s.sclk_mhz {
@@ -214,7 +217,7 @@ fn gpu_line(gpu: &GpuState, width: usize) -> Line<'static> {
     }
     if let Some(b) = badge {
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(b, Style::default().fg(theme::BG).bg(theme::RED)));
+        spans.push(Span::styled(b, Style::default().fg(theme::bg()).bg(theme::red())));
     }
     Line::from(spans)
 }
@@ -259,7 +262,7 @@ fn server_lines(server: &ServerState, width: u16, out: &mut Vec<Line<'static>>) 
                 || "unreachable".to_string(),
                 |since| format!("unreachable · {}", fmt_age(since.elapsed().as_secs_f64())),
             );
-            out.push(status_line(server, &note, Style::default().fg(theme::RED)));
+            out.push(status_line(server, &note, Style::default().fg(theme::red())));
             out.push(Line::from(Span::styled(
                 format!("{INDENT}{}", elide_middle(err, width.saturating_sub(2) as usize)),
                 theme::dim(),
@@ -306,13 +309,13 @@ fn server_body(server: &ServerState, width: u16, out: &mut Vec<Line<'static>>) {
 fn pending_line(server: &ServerState, p: &PendingState, w: usize) -> Line<'static> {
     let age = || fmt_age(p.since.elapsed().as_secs_f64());
     let (note, style) = match p.phase {
-        Phase::Loading => (format!("loading {}", age()), Style::default().fg(theme::YELLOW)),
-        Phase::Downloading => (format!("downloading {}", age()), Style::default().fg(theme::AQUA)),
+        Phase::Loading => (format!("loading {}", age()), Style::default().fg(theme::yellow())),
+        Phase::Downloading => (format!("downloading {}", age()), Style::default().fg(theme::aqua())),
         Phase::Sleeping => ("sleeping".to_string(), theme::dim()),
         Phase::Failed { exit_code: Some(c) } => {
-            (format!("failed (exit {c})"), Style::default().fg(theme::RED))
+            (format!("failed (exit {c})"), Style::default().fg(theme::red()))
         }
-        Phase::Failed { exit_code: None } => ("failed".to_string(), Style::default().fg(theme::RED)),
+        Phase::Failed { exit_code: None } => ("failed".to_string(), Style::default().fg(theme::red())),
     };
     let name = if p.phase == Phase::Sleeping { theme::dim() } else { theme::model_name() };
     let mut spans = vec![
@@ -353,7 +356,7 @@ fn model_lines(
     if let Some(err) = &model.error {
         out.push(Line::from(Span::styled(
             format!("{INDENT}{}", elide_middle(err, w.saturating_sub(2))),
-            Style::default().fg(theme::RED),
+            Style::default().fg(theme::red()),
         )));
     }
 
@@ -376,7 +379,7 @@ fn model_lines(
         model.decode_history(),
         model.live_decode_tps.filter(|_| model.processing),
         model.held.decode_tps,
-        theme::DECODE,
+        theme::decode(),
         spark_w,
     ));
     let mut prefill = rate_line(
@@ -384,7 +387,7 @@ fn model_lines(
         model.prefill_history(),
         model.live_prefill_tps.filter(|_| model.processing),
         model.held.prefill_tps,
-        theme::PREFILL,
+        theme::prefill(),
         spark_w,
     );
     // Prompt reuse rides the prefill row because the prefix cache is precisely the prefill that
@@ -427,7 +430,7 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
     let activity = if model.is_idle() {
         Span::styled("▏", theme::border())
     } else {
-        Span::styled("▏", Style::default().fg(theme::GREEN))
+        Span::styled("▏", Style::default().fg(theme::green()))
     };
     let mut spans = vec![
         activity,
@@ -443,13 +446,13 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
     }
     // Loom admission closed: what is in flight finishes, anything new is turned away.
     if model.loom.as_ref().is_some_and(|l| l.cur.is_draining()) {
-        spans.push(Span::styled("  draining", Style::default().fg(theme::YELLOW)));
+        spans.push(Span::styled("  draining", Style::default().fg(theme::yellow())));
         used += 10;
     }
     // A timed-out scrape is the dispatcher loading a model, not a fault: mark it in the header
     // and let the readings hold, rather than spending a row on an error that clears itself.
     if model.stalled {
-        spans.push(Span::styled(format!("  {STALLED}"), Style::default().fg(theme::YELLOW)));
+        spans.push(Span::styled(format!("  {STALLED}"), Style::default().fg(theme::yellow())));
         used += 3;
     }
 
@@ -573,11 +576,11 @@ fn slots_line(model: &ModelState) -> Line<'static> {
     if total > 0 {
         spans.push(Span::styled(
             BUSY_SLOT.to_string().repeat(busy),
-            Style::default().fg(theme::AQUA),
+            Style::default().fg(theme::aqua()),
         ));
         spans.push(Span::styled(
             TROUGH.to_string().repeat(total.saturating_sub(busy)),
-            Style::default().fg(theme::BG3),
+            Style::default().fg(theme::bg3()),
         ));
         spans.push(Span::styled(format!(" {busy}/{total}"), theme::value()));
     } else {
@@ -588,7 +591,7 @@ fn slots_line(model: &ModelState) -> Line<'static> {
     spans.push(Span::styled(
         format!("{queue:.0}"),
         if queue > 0.0 {
-            Style::default().fg(theme::YELLOW)
+            Style::default().fg(theme::yellow())
         } else {
             theme::value()
         },
@@ -609,7 +612,7 @@ fn loom_work_line(model: &ModelState, loom: &LoomState) -> Line<'static> {
     match loom.busy {
         Some(b) => spans.push(Span::styled(
             format!("{:>3.0}%", b * 100.0),
-            if model.processing { Style::default().fg(theme::AQUA) } else { theme::dim() },
+            if model.processing { Style::default().fg(theme::aqua()) } else { theme::dim() },
         )),
         None => spans.push(Span::styled("    —", theme::dim())),
     }
@@ -647,11 +650,11 @@ fn loom_work_line(model: &ModelState, loom: &LoomState) -> Line<'static> {
     // permanent `failed 0` is a column nobody reads until it matters. A cancel is the client
     // hanging up, so it warns rather than alarms.
     let o = loom.outcomes;
-    let red = Style::default().fg(theme::RED);
+    let red = Style::default().fg(theme::red());
     for (label, n, style) in [
         ("failed", o.failed, red),
         ("rejected", o.rejected, red),
-        ("cancelled", o.cancelled, Style::default().fg(theme::YELLOW)),
+        ("cancelled", o.cancelled, Style::default().fg(theme::yellow())),
     ] {
         if n > 0.0 {
             spans.push(Span::styled(format!("   {label} {n:.0}"), style));
@@ -669,7 +672,7 @@ fn loom_work_line(model: &ModelState, loom: &LoomState) -> Line<'static> {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn loom_rows_line(loom: &LoomState) -> Line<'static> {
     let s = &loom.cur;
-    let warn = |v: f64| if v > 0.0 { Style::default().fg(theme::YELLOW) } else { theme::value() };
+    let warn = |v: f64| if v > 0.0 { Style::default().fg(theme::yellow()) } else { theme::value() };
     let busy = (s.decode_rows + s.prefill_rows).max(0.0) as usize;
     let total = s.session_capacity.max(0.0) as usize;
 
@@ -677,11 +680,11 @@ fn loom_rows_line(loom: &LoomState) -> Line<'static> {
     if total > 0 {
         spans.push(Span::styled(
             BUSY_SLOT.to_string().repeat(busy.min(total)),
-            Style::default().fg(theme::AQUA),
+            Style::default().fg(theme::aqua()),
         ));
         spans.push(Span::styled(
             TROUGH.to_string().repeat(total.saturating_sub(busy)),
-            Style::default().fg(theme::BG3),
+            Style::default().fg(theme::bg3()),
         ));
         spans.push(Span::styled(format!(" {busy}/{total}"), theme::value()));
     } else {
@@ -689,9 +692,9 @@ fn loom_rows_line(loom: &LoomState) -> Line<'static> {
     }
     spans.extend([
         Span::styled("  decode ", theme::dim()),
-        Span::styled(format!("{:.0}", s.decode_rows), Style::default().fg(theme::DECODE)),
+        Span::styled(format!("{:.0}", s.decode_rows), Style::default().fg(theme::decode())),
         Span::styled(" · prefill ", theme::dim()),
-        Span::styled(format!("{:.0}", s.prefill_rows), Style::default().fg(theme::PREFILL)),
+        Span::styled(format!("{:.0}", s.prefill_rows), Style::default().fg(theme::prefill())),
     ]);
     // Rows the scheduler wants to run but can't — only worth a column when it is happening.
     if s.backpressured_rows > 0.0 {
@@ -749,7 +752,7 @@ fn slot_line(slot: &Slot, decode_tps: Option<f64>, w: usize) -> Line<'static> {
     spans.extend(bar(ratio, bar_w, theme::fill_color(ratio)));
     spans.push(Span::styled(tail, theme::value()));
     if let Some(rate) = rate {
-        spans.push(Span::styled(rate, Style::default().fg(theme::DECODE)));
+        spans.push(Span::styled(rate, Style::default().fg(theme::decode())));
     }
     Line::from(spans)
 }
@@ -815,7 +818,7 @@ fn bar(ratio: f64, width: usize, color: Color) -> Vec<Span<'static>> {
         Span::styled(FILLED.to_string().repeat(filled), Style::default().fg(color)),
         Span::styled(
             TROUGH.to_string().repeat(width.saturating_sub(filled)),
-            Style::default().fg(theme::BG3),
+            Style::default().fg(theme::bg3()),
         ),
     ]
 }
@@ -831,6 +834,7 @@ const HELP: &[(&str, &str)] = &[
     ("p", "pause polling"),
     ("r", "refresh now"),
     ("u", "unload a model"),
+    ("T", "pick a theme"),
     ("q, Esc", "quit"),
 ];
 
@@ -839,18 +843,18 @@ fn render_help(frame: &mut Frame, area: Rect) {
         .iter()
         .map(|(k, d)| {
             Line::from(vec![
-                Span::styled(format!(" {k:<20}"), Style::default().fg(theme::AQUA)),
+                Span::styled(format!(" {k:<20}"), Style::default().fg(theme::aqua())),
                 Span::styled((*d).to_string(), theme::value()),
             ])
         })
         .collect();
     lines.push(Line::default());
     lines.push(Line::from(vec![
-        Span::styled(format!(" {STALLED}  "), Style::default().fg(theme::YELLOW)),
+        Span::styled(format!(" {STALLED}  "), Style::default().fg(theme::yellow())),
         Span::styled("scrape timed out — the dispatcher is busy loading", theme::dim()),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(" u  ", Style::default().fg(theme::ORANGE)),
+        Span::styled(" u  ", Style::default().fg(theme::orange())),
         Span::styled("the only write path — polling itself stays GET-only", theme::dim()),
     ]));
     lines.push(Line::from(Span::styled(
@@ -862,7 +866,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let h = u16::try_from(lines.len()).unwrap_or(10) + 2;
     let popup = centered(area, w, h);
     let block = Block::bordered()
-        .border_style(Style::default().fg(theme::ORANGE))
+        .border_style(Style::default().fg(theme::orange()))
         .title_top(Line::from(" keys ").style(theme::title()))
         .style(theme::base());
     frame.render_widget(Clear, popup);
@@ -937,10 +941,10 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &App, cursor: usize) {
             // The selection is an inverse bar, so it owns both spans; only an unselected row can
             // afford to colour the busy marker on its own.
             let (left_style, right_style) = if row.selected {
-                let bar = Style::default().fg(theme::BG).bg(theme::ORANGE);
+                let bar = Style::default().fg(theme::bg()).bg(theme::orange());
                 (bar, bar)
             } else if row.busy {
-                (theme::value(), Style::default().fg(theme::RED))
+                (theme::value(), Style::default().fg(theme::red()))
             } else {
                 (theme::value(), theme::dim())
             };
@@ -957,10 +961,51 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &App, cursor: usize) {
     popup(frame, centered(area, w, h), " unload ", lines);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Theme picker
+// ---------------------------------------------------------------------------------------------
+
+/// One row per theme: its number, its name, and a swatch of its semantic hues painted on its own
+/// background — so every row previews itself, not just the one under the cursor.
+fn render_theme_picker(frame: &mut Frame, area: Rect, cursor: usize) {
+    const SWATCH: &str = "██";
+    let name_w = THEMES.iter().map(|p| p.name.chars().count()).max().unwrap_or(0);
+
+    let mut lines: Vec<Line<'static>> = THEMES
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let name_style = if i == cursor {
+                Style::default().fg(theme::bg()).bg(theme::orange())
+            } else {
+                theme::value()
+            };
+            let mut spans = vec![
+                Span::styled(format!(" {}  {:<name_w$} ", i + 1, p.name), name_style),
+                Span::styled(" ", Style::default().bg(p.bg)),
+            ];
+            for c in [p.red, p.green, p.yellow, p.blue, p.aqua, p.orange, p.fg] {
+                spans.push(Span::styled(SWATCH, Style::default().fg(c).bg(p.bg)));
+            }
+            spans.push(Span::styled(" ", Style::default().bg(p.bg)));
+            Line::from(spans)
+        })
+        .collect();
+    let legend = " jk preview · Enter keep · Esc revert ";
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(legend, theme::dim())));
+
+    // " n  name " + the swatch run, or the legend, whichever is wider; plus the border.
+    let row_w = 5 + name_w + 7 * SWATCH.chars().count() + 2;
+    let w = u16::try_from(row_w.max(legend.chars().count()) + 2).unwrap_or(u16::MAX).min(area.width);
+    let h = u16::try_from(lines.len()).unwrap_or(u16::MAX).saturating_add(2);
+    popup(frame, centered(area, w, h), " theme ", lines);
+}
+
 /// The shared overlay frame: clear what is underneath, then draw a titled box.
 fn popup(frame: &mut Frame, at: Rect, title: &'static str, lines: Vec<Line<'static>>) {
     let block = Block::bordered()
-        .border_style(Style::default().fg(theme::ORANGE))
+        .border_style(Style::default().fg(theme::orange()))
         .title_top(Line::from(title).style(theme::title()))
         .style(theme::base());
     frame.render_widget(Clear, at);
@@ -1050,7 +1095,7 @@ mod tests {
 
     #[test]
     fn spark_is_right_aligned_and_padded_to_width() {
-        let s = spark(&hist(&[Some(1.0), Some(2.0)]), 6, theme::GREEN);
+        let s = spark(&hist(&[Some(1.0), Some(2.0)]), 6, theme::green());
         let rendered = text(&s);
         assert_eq!(rendered.chars().count(), 6);
         assert!(rendered.starts_with("    "), "newest sample sits at the right edge");
@@ -1058,13 +1103,13 @@ mod tests {
 
     #[test]
     fn spark_scales_to_the_window_maximum() {
-        let s = spark(&hist(&[Some(0.0), Some(5.0), Some(10.0)]), 3, theme::GREEN);
+        let s = spark(&hist(&[Some(0.0), Some(5.0), Some(10.0)]), 3, theme::green());
         assert_eq!(text(&s), "▁▅█");
     }
 
     #[test]
     fn gaps_render_distinctly_from_zero() {
-        let s = spark(&hist(&[Some(0.0), None, Some(10.0)]), 3, theme::GREEN);
+        let s = spark(&hist(&[Some(0.0), None, Some(10.0)]), 3, theme::green());
         let rendered = text(&s);
         // A zero is a floor bar; a break in the series is not.
         assert_eq!(rendered.chars().next(), Some('▁'));
@@ -1075,7 +1120,7 @@ mod tests {
     #[test]
     fn spark_keeps_only_the_newest_samples_when_history_exceeds_width() {
         let vals: Vec<Option<f64>> = (0..50).map(|i| Some(f64::from(i))).collect();
-        let s = spark(&hist(&vals), 4, theme::GREEN);
+        let s = spark(&hist(&vals), 4, theme::green());
         // Last four of 0..49 scaled against max 49 — all near the top of the ramp.
         assert_eq!(text(&s).chars().count(), 4);
         assert_eq!(text(&s), "████");
@@ -1083,25 +1128,25 @@ mod tests {
 
     #[test]
     fn spark_of_an_all_zero_window_is_flat_not_full() {
-        let s = spark(&hist(&[Some(0.0); 4]), 4, theme::GREEN);
+        let s = spark(&hist(&[Some(0.0); 4]), 4, theme::green());
         assert_eq!(text(&s), "▁▁▁▁");
     }
 
     #[test]
     fn empty_history_renders_as_blank_of_the_right_width() {
-        let s = spark(&hist(&[]), 5, theme::GREEN);
+        let s = spark(&hist(&[]), 5, theme::green());
         assert_eq!(text(&s), "     ");
-        assert!(spark(&hist(&[Some(1.0)]), 0, theme::GREEN).is_empty());
+        assert!(spark(&hist(&[Some(1.0)]), 0, theme::green()).is_empty());
     }
 
     #[test]
     fn bar_fills_proportionally_and_clamps() {
-        assert_eq!(text(&bar(0.5, 10, theme::AQUA)), "█████░░░░░");
-        assert_eq!(text(&bar(0.0, 4, theme::AQUA)), "░░░░");
-        assert_eq!(text(&bar(1.0, 4, theme::AQUA)), "████");
+        assert_eq!(text(&bar(0.5, 10, theme::aqua())), "█████░░░░░");
+        assert_eq!(text(&bar(0.0, 4, theme::aqua())), "░░░░");
+        assert_eq!(text(&bar(1.0, 4, theme::aqua())), "████");
         // Out-of-range input must not panic or overflow the width.
-        assert_eq!(text(&bar(9.0, 4, theme::AQUA)), "████");
-        assert_eq!(text(&bar(-1.0, 4, theme::AQUA)), "░░░░");
+        assert_eq!(text(&bar(9.0, 4, theme::aqua())), "████");
+        assert_eq!(text(&bar(-1.0, 4, theme::aqua())), "░░░░");
     }
 
     #[test]
@@ -1148,7 +1193,7 @@ mod tests {
     }
 
     fn populated_app() -> App {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         let base = Instant::now();
         for tick in 0u32..4 {
             app.apply(ServerSnapshot {
@@ -1235,7 +1280,7 @@ mod tests {
     /// One vulkan model on dispatcher 1, three ticks apart, drafting `pos_shares` of each
     /// verification step per position. An empty `pos_shares` is a model that never drafts.
     fn one_model(slots: &str, pos_shares: &[f64]) -> App {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         let base = Instant::now();
         for tick in 0u32..3 {
             let mut sample = loaded_sample(f64::from(tick) * 250.0, f64::from(tick) * 4.5);
@@ -1313,7 +1358,7 @@ mod tests {
     fn each_generating_slot_shows_its_own_decode_rate() {
         // `one_model` doesn't move the slot counters, so drive two slots by hand: slot 0 at
         // 30 tok/s, slot 1 starved to 2.
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         let base = Instant::now();
         for tick in 0u32..3 {
             let slots = format!(
@@ -1497,7 +1542,7 @@ mod tests {
 
     #[test]
     fn renders_degraded_states_without_panicking() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         // Never answered.
         let out = draw(&mut app, 78, 14);
         assert!(out.contains("connecting"));
@@ -1704,7 +1749,7 @@ mod tests {
 
     #[test]
     fn a_narrow_strip_keeps_busy_gtt_and_the_alarm() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         let t0 = Instant::now();
         for s in 0..=10 {
             // Every dispatcher answers each second with nothing resident.

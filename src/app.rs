@@ -11,6 +11,7 @@ use crate::loom::{self, LoomSample, Outcomes, Ttft, bucket_delta};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
 use crate::models::{ModelMeta, Phase, Props, Slot};
 use crate::scrape::ServerSnapshot;
+use crate::theme::ThemeId;
 use crate::trace::{Grid, Trace};
 use crate::unload::{PendingUnload, UnloadOutcome};
 
@@ -19,12 +20,17 @@ pub struct App {
     pub should_quit: bool,
     pub paused: bool,
     pub overlay: Overlay,
+    /// The palette `ui::render` activates each frame. The theme picker writes it as the cursor
+    /// moves, so the whole dashboard is the preview.
+    pub theme: ThemeId,
+    /// What the config file asked for, so keeping a different one can say how to make it stick.
+    config_theme: ThemeId,
     /// The one transient message slot. `None` most of the time.
     pub notice: Option<Notice>,
     /// Chosen unloads waiting for `main` to hand them to the [`crate::unload::Unloader`].
     ///
     /// The indirection is not ceremony: it is what keeps `event` free of IO. Its test fixture is
-    /// `Config::default()`, which points at the real loopback dispatchers, so a key handler that
+    /// `Config::fixture()`, which points at the real loopback dispatchers, so a key handler that
     /// dialled directly would make `cargo test` fire live unloads at whatever is listening.
     pub outbox: Vec<PendingUnload>,
     pub scroll: u16,
@@ -103,6 +109,9 @@ pub enum Overlay {
     /// enough, and a second dialog only trains the reflex that dismisses it. The row carries the
     /// busy-slot count so the cost of the choice is on screen at the moment it is made.
     Picker { cursor: usize },
+    /// `T`. `cursor` indexes [`crate::theme::THEMES`] and is applied as it moves; `original` is
+    /// what `Esc` goes back to.
+    Theme { cursor: usize, original: ThemeId },
 }
 
 /// A one-line transient message in the chips row. Deliberately not a body row: an unload notice
@@ -280,6 +289,8 @@ impl App {
             should_quit: false,
             paused: false,
             overlay: Overlay::None,
+            theme: cfg.theme,
+            config_theme: cfg.theme,
             notice: None,
             outbox: Vec::new(),
             scroll: 0,
@@ -479,6 +490,39 @@ impl App {
         } else {
             self.overlay = Overlay::Picker { cursor: 0 };
         }
+    }
+
+    /// `T`. Opens on the theme in use, which is also what cancelling restores.
+    pub fn open_theme_picker(&mut self) {
+        self.overlay = Overlay::Theme { cursor: self.theme.index(), original: self.theme };
+    }
+
+    /// Cursor moved: the row under it becomes the live theme. Out-of-range is ignored.
+    pub fn preview_theme(&mut self, cursor: usize, original: ThemeId) {
+        if let Some(id) = ThemeId::nth(cursor) {
+            self.theme = id;
+            self.overlay = Overlay::Theme { cursor, original };
+        }
+    }
+
+    /// Chosen. The picker never writes the config, so a pick that differs from it says what line
+    /// would keep it rather than letting a restart silently undo it.
+    pub fn keep_theme(&mut self, id: ThemeId) {
+        self.theme = id;
+        if id != self.config_theme {
+            // Short on purpose: it shares the chips row with every dispatcher.
+            let text = format!("set theme = \"{}\" to keep it", id.name());
+            self.notice = Some(Notice::now(text, NoticeKind::Done));
+        }
+    }
+
+    /// First run wrote a commented config; say where, since the defaults are now in use.
+    pub fn note_config_created(&mut self, path: &std::path::Path) {
+        let shown = dirs::home_dir()
+            .and_then(|home| path.strip_prefix(home).ok())
+            .map_or_else(|| path.display().to_string(), |rel| format!("~/{}", rel.display()));
+        let text = format!("wrote {shown} — add your servers there");
+        self.notice = Some(Notice::now(text, NoticeKind::Done));
     }
 
     /// Chosen. Issuing the POST is `main`'s job — see [`Self::outbox`].
@@ -1096,7 +1140,7 @@ mod tests {
         /// One-second buckets, so a tick maps to a cell and these tests stay about the slot
         /// deltas. Bucketing itself is covered in [`crate::trace`].
         fn new() -> Self {
-            Self::with(&Config::from_toml_str("bucket_ms = 1000\n").unwrap())
+            Self::with(&Config { bucket_ms: 1000, ..Config::fixture() })
         }
 
         fn with(cfg: &Config) -> Self {
@@ -1141,7 +1185,7 @@ mod tests {
             &self.app.servers[0].models[0]
         }
 
-        /// The default config's loom-serve entry.
+        /// The fixture's loom-serve entry.
         fn loom_index(&self) -> usize {
             self.app.servers.iter().position(|s| s.kind == Backend::Loom).unwrap()
         }
@@ -1792,7 +1836,7 @@ mod tests {
 
     #[test]
     fn a_pending_model_keeps_its_first_sighting_until_its_phase_changes() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         let with = |phase| {
             let mut snap = snapshot(0, &[]);
             snap.pending = vec![PendingModel { id: "big".into(), phase, n_ctx: Some(262_144) }];
@@ -1825,7 +1869,7 @@ mod tests {
 
     #[test]
     fn the_title_build_needs_every_llama_dispatcher_to_agree() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply(with_build(0, "b12858-bf062c601"));
         // vulkan hasn't reported: rocm's build can't be claimed for it.
         assert_eq!(app.common_build(), None);
@@ -1875,7 +1919,7 @@ mod tests {
 
     #[test]
     fn scroll_is_clamped_to_the_rendered_content() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.content_height = 40;
         app.viewport_height = 10;
         app.scroll_by(1000);
@@ -1897,7 +1941,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_for_an_unknown_server_is_ignored() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply(ServerSnapshot {
             index: 99,
             health: Ok(()),
@@ -1947,7 +1991,7 @@ mod tests {
 
     #[test]
     fn unload_targets_flatten_every_dispatcher_in_body_order() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply(snapshot(0, &["a", "b"]));
         app.apply(snapshot(1, &["c"]));
 
@@ -1963,7 +2007,7 @@ mod tests {
 
     #[test]
     fn an_unload_result_becomes_a_notice_and_ages_out() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply_unload(&UnloadOutcome {
             server: 0,
             id: "a".to_string(),
@@ -1984,7 +2028,7 @@ mod tests {
 
     #[test]
     fn a_failure_outlives_a_glance_away() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply_unload(&UnloadOutcome {
             server: 0,
             id: "a".to_string(),
@@ -2001,7 +2045,7 @@ mod tests {
     #[test]
     fn an_already_unloaded_id_reads_as_done_not_as_a_failure() {
         // Racing another client to the same unload leaves the user exactly where they wanted.
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply_unload(&UnloadOutcome {
             server: 0,
             id: "a".to_string(),
@@ -2016,7 +2060,7 @@ mod tests {
     fn a_timed_out_unload_is_still_running_not_failed() {
         // The router serialises the unload behind the request in flight; a silent deadline is not
         // a rejection, and reporting one would be a lie the next tick corrects.
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply_unload(&UnloadOutcome {
             server: 0,
             id: "a".to_string(),
@@ -2027,7 +2071,7 @@ mod tests {
 
     #[test]
     fn a_queued_unload_carries_the_dispatcher_index() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.queue_unload(1, "a".to_string());
         assert_eq!(app.outbox.len(), 1);
         assert_eq!(app.outbox[0].server, 1);
@@ -2044,7 +2088,7 @@ mod tests {
 
     /// Every default dispatcher has answered with nothing resident.
     fn quiet_app() -> App {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         for i in 0..app.servers.len() {
             app.apply(snapshot(i, &[]));
         }
@@ -2128,7 +2172,7 @@ mod tests {
 
     #[test]
     fn a_dispatcher_that_has_not_answered_yet_is_not_quiet() {
-        let mut app = App::new(&Config::default());
+        let mut app = App::new(&Config::fixture());
         app.apply(snapshot(0, &[]));
         app.apply(snapshot(1, &[]));
         // Server 2 has never reported.

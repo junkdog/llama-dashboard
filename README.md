@@ -1,7 +1,7 @@
 # llama-dashboard
 
 Live throughput dashboard for one or more `llama-server` dispatchers, and for AMD's `loom-serve`
-alongside them. Gruvbox-dark, ratatui.
+alongside them. ratatui, in Gruvbox-dark or Tokyo Night.
 Polling is **strictly read-only** — every scrape is a `GET` carrying `autoload=false`, so it can
 never load a model, and therefore never evicts the resident one on a `--models-max 1` dispatcher.
 The one exception is `u`: pick a loaded llama-server model out of the list and it is unloaded.
@@ -24,7 +24,7 @@ There is no way to *load* one, by design, and loom models are never written to a
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                  │
 │   slots ▓░ 1/2   queue 0   avg busy/dec 1.00                                     │
 │   slot 1 ███████░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 214   45.8 tok/s │
-└ q quit · jk scroll · p pause · r refresh · u unload · ? help ────────────────────┘
+└ q quit · jk scroll · p pause · r refresh · u unload · T theme · ? help ──────────┘
 ```
 
 ## Install
@@ -34,24 +34,32 @@ cargo build --release
 ./target/release/llama-dashboard
 ```
 
-With no config file at all it polls llama-server on `127.0.0.1:11435` and `:11437`, and
-loom-serve on `:11439`.
+The first run writes a commented config to `~/.config/llama-dashboard.toml` and, until you edit it,
+polls one llama-server on its stock port, `127.0.0.1:8080`. Every setting in that file starts
+commented out, so creating it changes nothing.
 
 ## Configuration
 
 Read from `$LLAMA_DASHBOARD_CONFIG`, else `$XDG_CONFIG_HOME/llama-dashboard.toml`, else
-`~/.config/llama-dashboard.toml`. Every key is optional; a missing file is fine, a malformed one
-is fatal.
+`~/.config/llama-dashboard.toml`. Every key is optional. If the file at that path is missing, the
+first run creates it as above. A malformed file is fatal, and so is a `--config` path that doesn't
+exist. Nothing about any particular machine is compiled in: the built-in default is a single
+`llama` server on `127.0.0.1:8080`.
+
+`--print-default-config` prints the annotated template uncommented, ready to edit:
 
 ```zsh
 llama-dashboard --print-default-config > ~/.config/llama-dashboard.toml
 ```
+
+An example for a box with two llama-server dispatchers (ROCm and Vulkan builds) and loom-serve:
 
 ```toml
 poll_interval_ms = 1000     # scrape cadence per dispatcher
 bucket_ms        = 2000     # wall-clock width of one sparkline cell
 history          = 120      # cells per sparkline (4 minutes at the default bucket width)
 gpu              = "card1"  # GPU strip card; auto-detected when absent, "off" hides it
+theme            = "tokyonight-night"  # or "gruvbox-dark" (the default); `T` switches live
 
 [[server]]
 name = "rocm"
@@ -86,8 +94,16 @@ is simply absent when there is none.
 | `p` | pause polling |
 | `r` | refresh now |
 | `u` | unload a model — pick it from the list |
+| `T` | pick a theme |
 | `?` | help |
 | `q`, `Esc` | quit (`Esc` closes an overlay first) |
+
+### Themes
+
+`T` lists the themes, each with a swatch of its colors. Moving the cursor applies the theme under it
+to the whole dashboard, `Enter` keeps it, and `Esc` goes back to the one you started with. The
+picker never writes the config. A theme that differs from the config's `theme` is kept for the
+session only, and the status row shows the line that would keep it.
 
 ### Unloading
 

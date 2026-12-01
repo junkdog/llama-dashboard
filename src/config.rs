@@ -1,13 +1,18 @@
 //! Load `~/.config/llama-dashboard.toml`.
 //!
 //! Every field is defaulted, so the config file is optional — with no file at all the dashboard
-//! comes up pointing at the two local dispatchers. A present-but-malformed file is still fatal:
-//! silently falling back to defaults would hide a typo'd host and look like a dead server.
+//! comes up pointing at a stock llama-server on `127.0.0.1:8080`. The machine-specific setup lives
+//! in the file, not here, so the binary carries nothing about any one box. A present-but-malformed
+//! file is still fatal: silently falling back to defaults would hide a typo'd host and look like a
+//! dead server.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+
+use crate::theme::ThemeId;
 
 /// Commented template emitted by `--print-default-config`. Kept in sync with [`Config::default`]
 /// by the `template_matches_defaults` test.
@@ -18,6 +23,10 @@ pub const DEFAULT_CONFIG: &str = r#"# llama-dashboard configuration.
 
 # How often each dispatcher is scraped, in milliseconds.
 poll_interval_ms = 1000
+
+# Startup theme: "gruvbox-dark" or "tokyonight-night". `T` opens a picker to switch it for the
+# session.
+theme = "gruvbox-dark"
 
 # Wall-clock width of one sparkline cell, and how many cells are kept. Buckets are deliberately
 # decoupled from the scrape cadence: a model mid-prefill holds its endpoints for the length of a
@@ -45,20 +54,43 @@ history   = 120
 #
 # `url` may also be `unix:<path>` to talk to a server's unix socket directly (loom-serve's
 # `--listen=unix:path`), with `%t` standing for $XDG_RUNTIME_DIR as in systemd units.
+#
+# The default is one llama-server on its stock port. A box with several dispatchers lists each:
+#
+#   [[server]]
+#   name = "rocm"
+#   url  = "http://127.0.0.1:11435"
+#
+#   [[server]]
+#   name       = "vulkan"
+#   url        = "http://127.0.0.1:11437"
+#   timeout_ms = 20000
+#
+#   [[server]]
+#   name = "loom"
+#   url  = "unix:%t/loom/loom.sock"
+#   kind = "loom"
 
 [[server]]
-name = "rocm"
-url  = "http://127.0.0.1:11435"
-
-[[server]]
-name = "vulkan"
-url  = "http://127.0.0.1:11437"
-
-[[server]]
-name = "loom"
-url  = "http://127.0.0.1:11439"
-kind = "loom"
+name = "llama"
+url  = "http://127.0.0.1:8080"
 "#;
+
+/// [`DEFAULT_CONFIG`] with every setting commented out: what a first run writes. It parses to
+/// exactly the defaults, so creating it changes nothing until it is edited — but the knobs and
+/// their explanations are already in the file the user will open.
+pub fn first_run_config() -> String {
+    DEFAULT_CONFIG
+        .lines()
+        .map(|l| {
+            if l.is_empty() || l.starts_with('#') {
+                format!("{l}\n")
+            } else {
+                format!("# {l}\n")
+            }
+        })
+        .collect()
+}
 
 /// The URL base requests are built on when the transport is a unix socket: reqwest ignores the
 /// host and dials the socket, so only the path matters.
@@ -101,6 +133,8 @@ pub struct Config {
     pub history: usize,
     /// The DRM card to read GPU telemetry from (`"card1"`), `"off"`, or `None` to auto-detect.
     pub gpu: Option<String>,
+    /// The palette the dashboard starts in. `T` switches it for the session only.
+    pub theme: ThemeId,
     /// The dispatchers to poll. `[[server]]` in TOML.
     #[serde(rename = "server")]
     pub servers: Vec<ServerConfig>,
@@ -129,26 +163,35 @@ impl Default for Config {
             bucket_ms: default_bucket_ms(),
             history: default_history(),
             gpu: None,
+            theme: ThemeId::default(),
+            servers: vec![ServerConfig {
+                name: "llama".to_string(),
+                url: "http://127.0.0.1:8080".to_string(),
+                timeout_ms: default_timeout_ms(),
+                kind: Backend::Llama,
+            }],
+        }
+    }
+}
+
+#[cfg(test)]
+impl Config {
+    /// Two llama dispatchers and a loom, the layout the `app`, `event` and `ui` tests are written
+    /// against. Nothing dials these: `event` is IO-free and the tests feed snapshots by hand.
+    pub fn fixture() -> Self {
+        let server = |name: &str, port: u16, kind: Backend| ServerConfig {
+            name: name.to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            timeout_ms: default_timeout_ms(),
+            kind,
+        };
+        Config {
             servers: vec![
-                ServerConfig {
-                    name: "rocm".to_string(),
-                    url: "http://127.0.0.1:11435".to_string(),
-                    timeout_ms: default_timeout_ms(),
-                    kind: Backend::Llama,
-                },
-                ServerConfig {
-                    name: "vulkan".to_string(),
-                    url: "http://127.0.0.1:11437".to_string(),
-                    timeout_ms: default_timeout_ms(),
-                    kind: Backend::Llama,
-                },
-                ServerConfig {
-                    name: "loom".to_string(),
-                    url: "http://127.0.0.1:11439".to_string(),
-                    timeout_ms: default_timeout_ms(),
-                    kind: Backend::Loom,
-                },
+                server("rocm", 11435, Backend::Llama),
+                server("vulkan", 11437, Backend::Llama),
+                server("loom", 11439, Backend::Loom),
             ],
+            ..Config::default()
         }
     }
 }
@@ -172,8 +215,10 @@ const fn default_timeout_ms() -> u64 {
 }
 
 impl Config {
-    /// Resolve the config path and load it. A missing file yields [`Config::default`].
-    pub fn load(override_path: Option<&PathBuf>) -> Result<Self> {
+    /// Resolve the config path and load it. A missing file yields [`Config::default`], and on the
+    /// default path it is also created from [`first_run_config`]; the second value is where, so
+    /// the UI can say so.
+    pub fn load(override_path: Option<&PathBuf>) -> Result<(Self, Option<PathBuf>)> {
         let path = match override_path {
             Some(p) => p.clone(),
             None => Self::path()?,
@@ -183,11 +228,16 @@ impl Config {
             // Only the *default* path may be absent. An explicit --config that doesn't exist is a
             // typo, not a request for defaults.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && override_path.is_none() => {
-                return Ok(Config::default());
+                // Failing to write it is not worth refusing to start over: a read-only home still
+                // runs on the defaults, it just doesn't get the file.
+                let created = write_first_run(&path).ok().map(|()| path);
+                return Ok((Config::default(), created));
             }
             Err(e) => return Err(e).with_context(|| format!("reading config {}", path.display())),
         };
-        Self::from_toml_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+        let cfg = Self::from_toml_str(&text)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        Ok((cfg, None))
     }
 
     /// Where [`Config::load`] looks when no `--config` is given.
@@ -256,6 +306,18 @@ impl ServerConfig {
     }
 }
 
+/// `create_new`, so a file that appeared since the read is never overwritten.
+fn write_first_run(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(first_run_config().as_bytes())
+}
+
 /// Spelled the way `loom-serve --listen=unix:path` spells it.
 const UNIX_PREFIX: &str = "unix:";
 
@@ -268,12 +330,48 @@ mod tests {
         let cfg = Config::from_toml_str("").unwrap();
         assert_eq!(cfg.poll_interval_ms, 1000);
         assert_eq!(cfg.history, 120);
-        assert_eq!(cfg.servers.len(), 3);
-        assert_eq!(cfg.servers[0].name, "rocm");
-        assert_eq!(cfg.servers[1].url, "http://127.0.0.1:11437");
+        assert_eq!(cfg.theme, ThemeId::default());
+        // Nothing machine-specific: one stock llama-server.
+        assert_eq!(cfg.servers.len(), 1);
+        assert_eq!(cfg.servers[0].name, "llama");
+        assert_eq!(cfg.servers[0].url, "http://127.0.0.1:8080");
         assert_eq!(cfg.servers[0].timeout_ms, 20_000);
         assert_eq!(cfg.servers[0].kind, Backend::Llama);
-        assert_eq!(cfg.servers[2].kind, Backend::Loom);
+    }
+
+    #[test]
+    fn theme_is_read_by_name_and_a_typo_is_fatal() {
+        let cfg = Config::from_toml_str("theme = \"tokyonight-night\"\n").unwrap();
+        assert_eq!(cfg.theme.name(), "tokyonight-night");
+        let err = format!("{:#}", Config::from_toml_str("theme = \"tokyonight\"\n").unwrap_err());
+        assert!(err.contains("gruvbox-dark, tokyonight-night"), "{err}");
+    }
+
+    #[test]
+    fn the_first_run_file_is_all_comments_and_parses_to_the_defaults() {
+        let text = first_run_config();
+        assert!(text.lines().all(|l| l.is_empty() || l.starts_with('#')), "{text}");
+        let cfg = Config::from_toml_str(&text).unwrap();
+        assert_eq!(cfg.servers[0].url, Config::default().servers[0].url);
+        // Uncommenting a key is the whole edit: the setting lines keep their exact spelling.
+        assert!(text.contains("\n# theme = \"gruvbox-dark\"\n"));
+    }
+
+    #[test]
+    fn the_first_run_file_is_created_once_and_never_overwritten() {
+        let dir = std::env::temp_dir()
+            .join(format!("llama-dashboard-test-{}", std::process::id()))
+            .join("nested");
+        let path = dir.join("llama-dashboard.toml");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+
+        write_first_run(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first_run_config());
+        std::fs::write(&path, "history = 7\n").unwrap();
+        assert!(write_first_run(&path).is_err(), "an existing file must not be replaced");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "history = 7\n");
+
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -383,6 +481,9 @@ mod tests {
         let defaults = Config::default();
         assert_eq!(from_template.poll_interval_ms, defaults.poll_interval_ms);
         assert_eq!(from_template.history, defaults.history);
+        assert_eq!(from_template.bucket_ms, defaults.bucket_ms);
+        assert_eq!(from_template.theme, defaults.theme);
+        assert_eq!(from_template.gpu, defaults.gpu);
         let names: Vec<&str> = from_template.servers.iter().map(|s| s.name.as_str()).collect();
         let want: Vec<&str> = defaults.servers.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, want);
