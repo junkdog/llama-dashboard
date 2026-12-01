@@ -10,7 +10,7 @@ use crate::client::Unloaded;
 use crate::loom::{self, LoomSample, Outcomes, Ttft, bucket_delta};
 use crate::metrics::{Rates, Sample, rates, tokens_per_decode};
 use crate::models::{ModelMeta, Phase, Props, Slot};
-use crate::scrape::ServerSnapshot;
+use crate::scrape::{ModelMemory, ServerSnapshot};
 use crate::theme::ThemeId;
 use crate::trace::{Grid, Trace};
 use crate::unload::{PendingUnload, UnloadOutcome};
@@ -173,6 +173,9 @@ pub struct ModelState {
     pub id: String,
     pub meta: Option<ModelMeta>,
     pub props: Option<Props>,
+    /// GPU footprint from the last poll; `None` when it couldn't be read (a remote dispatcher, a
+    /// child not found, a loom `/v1/status` that failed).
+    pub memory: Option<ModelMemory>,
     pub slots: Vec<Slot>,
     pub error: Option<String>,
     /// A per-model endpoint timed out on the last tick — the dispatcher is loading something.
@@ -366,6 +369,7 @@ impl App {
             };
             state.meta = scrape.meta;
             state.props = scrape.props;
+            state.memory = scrape.memory;
             state.error = scrape.error;
             state.stalled = scrape.stalled;
             if server.kind == Backend::Loom {
@@ -672,6 +676,7 @@ impl ModelState {
             id: id.to_string(),
             meta: None,
             props: None,
+            memory: None,
             slots: Vec::new(),
             error: None,
             stalled: false,
@@ -1195,6 +1200,7 @@ mod tests {
                     sample,
                     slots,
                     props: None,
+                    memory: None,
                     loom: None,
                     error: None,
                     stalled,
@@ -1227,6 +1233,7 @@ mod tests {
                     sample: None,
                     slots: None,
                     props: None,
+                    memory: None,
                     stalled: read.is_none(),
                     loom: read,
                     error: None,
@@ -1975,6 +1982,7 @@ mod tests {
                 sample: Some(sample(1.0, 1.0)),
                 slots: Some(Vec::new()),
                 props: None,
+                memory: None,
                 loom: None,
                 error: None,
                 stalled: false,
@@ -2002,6 +2010,7 @@ mod tests {
                     sample: None,
                     slots: Some(Vec::new()),
                     props: None,
+                    memory: None,
                     loom: None,
                     error: None,
                     stalled: false,

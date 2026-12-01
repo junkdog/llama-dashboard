@@ -28,6 +28,7 @@ mod gpu;
 mod loom;
 mod metrics;
 mod models;
+mod procmem;
 mod scrape;
 mod theme;
 mod trace;

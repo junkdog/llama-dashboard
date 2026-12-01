@@ -18,6 +18,7 @@ use crate::app::{
     App, GpuState, Health, LoomState, ModelState, NoticeKind, Overlay, PendingState, ServerState,
 };
 use crate::models::{Phase, Slot};
+use crate::scrape::ModelMemory;
 use crate::theme::{self, THEMES};
 
 /// Ramp used for both sparklines and bar fills.
@@ -42,6 +43,51 @@ const RATE_W: usize = 13;
 /// `"  reuse 100%"` — the prompt-cache column on the prefill row.
 const REUSE_W: usize = 12;
 
+/// The bottom border's key hints, as `(key, label)`.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("q", "quit"),
+    ("jk", "scroll"),
+    ("p", "pause"),
+    ("r", "refresh"),
+    ("u", "unload"),
+    ("T", "theme"),
+    ("?", "help"),
+];
+
+/// ` quit · jk scroll · pause · … `, with each key in the bright key style and the rest dim. A
+/// one-letter key that is a letter of its label is drawn inside the label rather than ahead of it
+/// (`quit`), taking the key's case when only the case differs (`T` → `Theme`, so the hint still
+/// says shift). Any other key goes before the label (`jk scroll`, `? help`).
+fn shortcut_bar(shortcuts: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = vec![Span::styled(" ", theme::dim())];
+    for (i, (key, label)) in shortcuts.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", theme::dim()));
+        }
+        let mut chars = key.chars();
+        let single = chars.next().filter(|_| chars.next().is_none());
+        let at = single.and_then(|k| {
+            label.find(k).or_else(|| {
+                label.char_indices().find(|(_, c)| c.eq_ignore_ascii_case(&k)).map(|(i, _)| i)
+            })
+        });
+        match (single, at) {
+            (Some(k), Some(at)) => {
+                let rest = &label[at + k.len_utf8()..];
+                spans.push(Span::styled(label[..at].to_string(), theme::dim()));
+                spans.push(Span::styled(k.to_string(), theme::key()));
+                spans.push(Span::styled(rest.to_string(), theme::dim()));
+            }
+            _ => {
+                spans.push(Span::styled((*key).to_string(), theme::key()));
+                spans.push(Span::styled(format!(" {label}"), theme::dim()));
+            }
+        }
+    }
+    spans.push(Span::styled(" ", theme::dim()));
+    Line::from(spans)
+}
+
 pub fn render(frame: &mut Frame, app: &mut App) {
     // First, before any style is built: every `theme::` accessor below reads the active palette.
     theme::activate(app.theme);
@@ -53,10 +99,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         // Keep content off the border; the right-aligned columns otherwise sit flush against it.
         .padding(Padding::horizontal(1))
         .title_top(Line::from(" llama-dashboard ").style(theme::title()))
-        .title_bottom(
-            Line::from(" q quit · jk scroll · p pause · r refresh · u unload · T theme · ? help ")
-                .style(theme::dim()),
-        );
+        .title_bottom(shortcut_bar(SHORTCUTS));
     if let Some(build) = app.common_build() {
         block = block.title_top(Line::from(format!(" {build} ")).right_aligned().style(theme::dim()));
     }
@@ -424,7 +467,7 @@ fn model_lines(
     }
 }
 
-/// `▏rocm · <id>  Q8_0  ⋯                 36.4 GiB · peak 36K/256K ctx`
+/// `▏rocm · <id>  Q8_0  ⋯             gpu 41.2 GiB · peak 36K/256K ctx`
 fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'static> {
     // Activity marker: lit while the last interval actually decoded tokens.
     let activity = if model.is_idle() {
@@ -456,10 +499,18 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
         used += 3;
     }
 
-    let mut right = String::new();
-    if let Some(size) = model.meta.as_ref().map(|m| m.size).filter(|n| *n > 0) {
-        right = fmt_bytes(size);
-    }
+    // What the model holds on the GPU, labelled by where the figure comes from. Without a reading,
+    // the weights' size from the inventory, unlabelled as before: a floor, not the footprint.
+    let (mem_label, mut right) = match model.memory.filter(|m| m.bytes() > 0) {
+        Some(ModelMemory::Process(b)) => ("gpu ", fmt_bytes(b)),
+        Some(ModelMemory::Pool { bytes, shared }) => {
+            (if shared { "shared pool " } else { "pool " }, fmt_bytes(bytes))
+        }
+        None => {
+            let size = model.meta.as_ref().map(|m| m.size).filter(|n| *n > 0);
+            ("", size.map_or_else(String::new, fmt_bytes))
+        }
+    };
     if let Some(n_ctx) = model.context_size() {
         if !right.is_empty() {
             right.push_str(" · ");
@@ -472,8 +523,11 @@ fn model_header(server: &ServerState, model: &ModelState, w: usize) -> Line<'sta
         }
     }
     if !right.is_empty() {
-        let pad = w.saturating_sub(used + right.chars().count()).max(1);
+        let pad = w.saturating_sub(used + mem_label.len() + right.chars().count()).max(1);
         spans.push(Span::raw(" ".repeat(pad)));
+        if !mem_label.is_empty() {
+            spans.push(Span::styled(mem_label, theme::dim()));
+        }
         spans.push(Span::styled(right, theme::value()));
     }
     Line::from(spans)
@@ -1228,6 +1282,7 @@ mod tests {
                         endpoint_metrics: true,
                         endpoint_slots: true,
                     }),
+                    memory: None,
                     loom: None,
                     error: None,
                     stalled: false,
@@ -1253,6 +1308,46 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn shortcut_keys_merge_into_their_labels_and_are_drawn_bright() {
+        let line = shortcut_bar(SHORTCUTS);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, " quit · jk scroll · pause · refresh · unload · Theme · ? help ");
+        let keys: Vec<&str> = line
+            .spans
+            .iter()
+            .filter(|s| s.style == theme::key())
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(keys, ["q", "jk", "p", "r", "u", "T", "?"]);
+        // A letter inside the label, not the first one, is still the one picked out.
+        let mid = shortcut_bar(&[("x", "next")]);
+        let parts: Vec<&str> = mid.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(parts, [" ", "ne", "x", "t", " "]);
+    }
+
+    #[test]
+    fn model_header_shows_the_gpu_footprint_and_falls_back_to_the_weights() {
+        let mut app = populated_app();
+        let header = |app: &mut App| {
+            let out = draw(app, 100, 20);
+            out.lines().find(|l| l.contains("qwen3.6-35B")).unwrap().to_string()
+        };
+        // No reading: the inventory's weights size, unlabelled.
+        let line = header(&mut app);
+        assert!(line.contains(" 36.4 GiB · "), "{line}");
+        assert!(!line.contains("gpu "), "{line}");
+
+        app.servers[0].models[0].memory = Some(ModelMemory::Process(44_291_850_240));
+        let line = header(&mut app);
+        assert!(line.contains("gpu 41.2 GiB · "), "{line}");
+        assert!(!line.contains("36.4 GiB"), "{line}");
+
+        let pool = ModelMemory::Pool { bytes: 32_556_208_128, shared: true };
+        app.servers[0].models[0].memory = Some(pool);
+        assert!(header(&mut app).contains("shared pool 30.3 GiB · "));
     }
 
     #[test]
@@ -1303,6 +1398,7 @@ mod tests {
                     sample: Some(sample),
                     slots: serde_json::from_str(slots).unwrap(),
                     props: None,
+                    memory: None,
                     loom: None,
                     error: None,
                     stalled: false,
@@ -1383,6 +1479,7 @@ mod tests {
                     sample: None,
                     slots: serde_json::from_str(&slots).unwrap(),
                     props: None,
+                    memory: None,
                     loom: None,
                     error: None,
                     stalled: false,
@@ -1443,6 +1540,7 @@ mod tests {
                     sample: None,
                     slots: None,
                     props: None,
+                    memory: None,
                     loom: Some(LoomSample {
                         incarnation: Some(1),
                         decode_tokens: t * 32.0,
@@ -1614,6 +1712,7 @@ mod tests {
                 sample: None,
                 slots: Some(Vec::new()),
                 props: None,
+                memory: None,
                 loom: None,
                 error: None,
                 stalled: false,

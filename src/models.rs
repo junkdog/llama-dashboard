@@ -77,6 +77,10 @@ pub struct ModelStatus {
     pub exit_code: Option<i64>,
     #[serde(default)]
     pub failed: bool,
+    /// The child's argv, as the router launches it: `--alias <id>` and `--port <n>` among it.
+    /// [`crate::procmem`] finds the child's PID by these.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -125,7 +129,9 @@ pub struct ModelMeta {
     #[allow(dead_code, reason = "part of the documented meta payload; not surfaced")]
     #[serde(default)]
     pub n_params: u64,
-    /// Bytes resident. The only per-model memory figure the API offers; there is no VRAM reading.
+    /// The weights' bytes. The only memory figure the API offers, and a floor: the KV cache and
+    /// compute buffers come on top. The whole footprint is read off the child itself, see
+    /// [`crate::procmem`].
     #[serde(default)]
     pub size: u64,
     #[serde(default)]
@@ -327,6 +333,61 @@ pub struct LoomRegistration {
     /// build doesn't know about must read as "not ready", not fail the inventory.
     #[serde(default)]
     pub registration: String,
+    /// The memory pool the deployment lives in, keyed as `/v1/status` lists them. Several models
+    /// can share one.
+    #[serde(default)]
+    pub pool: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// loom-serve GET /v1/status — only the pools' committed storage is read
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LoomStatus {
+    #[serde(default)]
+    pub server: LoomServer,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LoomServer {
+    #[serde(default)]
+    pub resources: LoomResources,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LoomResources {
+    #[serde(default)]
+    pub pools: Vec<LoomPool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoomPool {
+    pub key: String,
+    #[serde(default)]
+    pub memory: LoomPoolMemory,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LoomPoolMemory {
+    #[serde(default)]
+    pub storage: LoomPoolStorage,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LoomPoolStorage {
+    /// Device memory the pool holds for its models' weights and caches. With `fixed` backing it
+    /// is committed up front and never moves; `elastic` grows and shrinks with activation.
+    #[serde(default)]
+    pub committed_bytes: u64,
+}
+
+impl LoomStatus {
+    /// The pool's committed storage, or `None` for a pool `/v1/status` doesn't list.
+    pub fn committed(&self, pool: &str) -> Option<u64> {
+        let pools = &self.server.resources.pools;
+        pools.iter().find(|p| p.key == pool).map(|p| p.memory.storage.committed_bytes)
+    }
 }
 
 impl LoomModelEntry {
@@ -545,7 +606,7 @@ mod tests {
         let entry = |reg: &str| LoomModelEntry {
             id: "m".into(),
             context_length: 0,
-            loom: LoomRegistration { registration: reg.into() },
+            loom: LoomRegistration { registration: reg.into(), pool: String::new() },
         };
         assert_eq!(entry("preparing").phase(), Some(Phase::Loading));
         assert_eq!(entry("failed").phase(), Some(Phase::Failed { exit_code: None }));
@@ -592,5 +653,24 @@ mod tests {
         assert_eq!(r.data[0].meta().n_ctx, 32_768);
         assert!(!r.data[1].is_ready(), "preparing is not ready");
         assert!(!r.data[2].is_ready(), "no registration at all is not ready either");
+        assert_eq!(r.data[0].loom.pool, "pool");
+    }
+
+    /// The pool entry of loom-serve 0.3.0's `/v1/status` on :11439, 2026-12-01, serving
+    /// inkling-2-mini at 32k context (workspace counters trimmed).
+    const LOOM_STATUS: &str = r#"{"data":[],"server":{"worker_count":1,"resources":{"pools":[
+        {"key":"pool","devices":[0],"idle":{"workspace_ms":0,"parameter_ms":0},
+         "memory":{"backing":"fixed","retained":null,
+                   "storage":{"reserved_bytes":32556208128,"committed_bytes":32556208128,"abandoned_bytes":0},
+                   "workspace":{"reserved_bytes":0,"committed_bytes":1979711488,"free_bytes":1979711488}}}
+    ]}}}"#;
+
+    #[test]
+    fn loom_status_reads_committed_storage_per_pool() {
+        let s: LoomStatus = serde_json::from_str(LOOM_STATUS).unwrap();
+        assert_eq!(s.committed("pool"), Some(32_556_208_128));
+        assert_eq!(s.committed("other"), None);
+        let bare: LoomStatus = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.committed("pool"), None);
     }
 }

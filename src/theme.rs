@@ -174,6 +174,11 @@ pub fn value() -> Style {
     Style::default().fg(p().fg2)
 }
 
+/// A shortcut key in the hint bar: the brightest foreground, against the dim labels around it.
+pub fn key() -> Style {
+    Style::default().fg(p().fg).add_modifier(Modifier::BOLD)
+}
+
 pub fn header() -> Style {
     Style::default().fg(p().blue).add_modifier(Modifier::BOLD)
 }

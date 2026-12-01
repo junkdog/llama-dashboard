@@ -283,6 +283,24 @@ impl ServerConfig {
         }
     }
 
+    /// Whether the dispatcher runs on this machine — a unix socket, or a loopback host — so its
+    /// processes are ours to look up in `/proc`. A LAN address naming this same box reads as
+    /// remote: the cost is a missing reading, where the opposite mistake would attribute a local
+    /// process to a remote model.
+    pub fn is_local(&self) -> bool {
+        if self.url.starts_with(UNIX_PREFIX) {
+            return true;
+        }
+        let after_scheme = self.url.split_once("//").map_or(self.url.as_str(), |(_, r)| r);
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        let host = match authority.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(v6),
+            None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+        };
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
     /// Base with any trailing slash removed, so `format!("{base}/metrics")` is always well-formed.
     /// For a unix socket only the path of a request matters, so this is a fixed placeholder host.
     pub fn base(&self) -> &str {
@@ -609,6 +627,29 @@ mod tests {
         // No port to pick out: fall back to the full URL rather than inventing one.
         assert_eq!(mk("http://example.test").host_label(), "http://example.test");
         assert_eq!(mk("unix:%t/loom/loom.sock").host_label(), "loom.sock");
+    }
+
+    #[test]
+    fn only_loopback_and_unix_sockets_are_local() {
+        let mk = |url: &str| ServerConfig {
+            name: "n".to_string(),
+            url: url.to_string(),
+            timeout_ms: 2000,
+            kind: Backend::Llama,
+        };
+        for local in [
+            "http://127.0.0.1:11435",
+            "http://127.0.0.2:8080/",
+            "http://localhost:11437",
+            "http://LOCALHOST",
+            "http://[::1]:8080",
+            "unix:%t/loom/loom.sock",
+        ] {
+            assert!(mk(local).is_local(), "{local}");
+        }
+        for remote in ["http://192.168.1.20:8080", "http://gpu-box:8080", "http://[fe80::1]:80"] {
+            assert!(!mk(remote).is_local(), "{remote}");
+        }
     }
 
     #[test]

@@ -170,6 +170,7 @@ mod tests {
                             .collect(),
                     ),
                     props: None,
+                    memory: None,
                     loom: None,
                     error: None,
                     stalled: false,

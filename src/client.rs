@@ -21,7 +21,8 @@ use reqwest::StatusCode;
 
 use crate::config::ServerConfig;
 use crate::models::{
-    LoomModelEntry, LoomModelsResponse, ModelEntry, ModelsResponse, Props, SYNTHETIC_DEFAULT_ID,
+    LoomModelEntry, LoomModelsResponse, LoomStatus, ModelEntry, ModelsResponse, Props,
+    SYNTHETIC_DEFAULT_ID,
     Slot,
 };
 
@@ -114,6 +115,12 @@ impl ServerClient {
     /// drop, and no autoload to guard against — loom reads never activate weights.
     pub fn loom_models(&self) -> Result<Vec<LoomModelEntry>> {
         Ok(self.get_json::<LoomModelsResponse>("/v1/models")?.data)
+    }
+
+    /// loom-serve's `/v1/status`: per-model lifecycle plus the server's memory pools. ~3 KB and
+    /// sub-millisecond, and like every loom read it never activates weights.
+    pub fn loom_status(&self) -> Result<LoomStatus> {
+        self.get_json("/v1/status")
     }
 
     /// loom-serve's `/metrics`: one body for every model, told apart by label rather than by URL.

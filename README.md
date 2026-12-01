@@ -12,19 +12,19 @@ There is no way to *load* one, by design, and loom models are never written to a
 │ ● rocm :11435 1/5   ● vulkan :11437 1/21                                         │
 │ gpu 63% · 2131 MHz · 54 W · 37°C · GTT 36.0/124 GiB · VRAM 432/512 MiB           │
 │ ──────────────────────────────────────────────────────────────────────────────── │
-│ ▏rocm · qwen3.6-35B-A3B-UD-Q8_K_XL  Q8_0                     36.4 GiB · 256K ctx │
+│ ▏rocm · qwen3.6-35B-A3B-UD-Q8_K_XL  Q8_0                 gpu 41.2 GiB · 256K ctx │
 │   decode                             ╌▇▇█▇█▇▆█▇▆▇   20.9 tok/s                   │
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                   │
 │   MTP       69.9%  pos 79 61  tok/dec 2.41                                       │
 │   slots ▓░░░ 1/4   queue 0   avg busy/dec 1.04                                   │
 │   slot 1 ░░░░░░░░░░░░░░░░░░░░░░░  387 / 262144   cache 0%   gen 41%   20.9 tok/s │
 │ ──────────────────────────────────────────────────────────────────────────────── │
-│ ▏vulkan · LFM2.5-2.6B-Q8_0                                     2.7 GiB · 64K ctx │
+│ ▏vulkan · LFM2.5-2.6B-Q8_0                                 gpu 3.4 GiB · 64K ctx │
 │   decode                             ╌█▇███████████   45.8 tok/s                 │
 │   prefill                            ╌▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s                  │
 │   slots ▓░ 1/2   queue 0   avg busy/dec 1.00                                     │
 │   slot 1 ███████░░░░░░░░░░░░░░  22080 / 65536   cache 28%   gen 214   45.8 tok/s │
-└ q quit · jk scroll · p pause · r refresh · u unload · T theme · ? help ──────────┘
+└ quit · jk scroll · pause · refresh · unload · Theme · ? help ────────────────────┘
 ```
 
 ## Install
@@ -97,6 +97,9 @@ is simply absent when there is none.
 | `T` | pick a theme |
 | `?` | help |
 | `q`, `Esc` | quit (`Esc` closes an overlay first) |
+
+The bottom border lists the common ones. A key that is a letter of its label is drawn bright inside
+the label (`quit`, `Theme` for `T`) rather than ahead of it.
 
 ### Themes
 
@@ -184,6 +187,12 @@ Then per loaded model, on every configured dispatcher:
 - **tok/dec** — tokens per `llama_decode()` call, the end-to-end speculative-decode multiplier
   (1.0 without speculation).
 - **slots / queue** — busy slots, deferred requests, mean busy slots per decode.
+- **gpu** — what the model holds on the GPU (`gpu 41.2 GiB` in the header): weights, KV cache and
+  compute buffers together, read from the llama-server child's `/proc/<pid>/fdinfo` (resident GTT
+  plus VRAM over its DRM clients). The child is found by the `--alias` and `--port` the router
+  lists in its `status.args`. Only for a dispatcher on loopback or a unix socket, since a remote
+  model's child isn't in this machine's `/proc`. Without a reading the header shows the weights'
+  size from `meta.size`, unlabeled, as a floor.
 - **peak** — the largest context the model has ever held, against its window (`peak 36K/256K ctx`
   in the header). A high-water mark over the child's life, not a live reading.
 - **context fill / cache / progress** for the slot that is actually processing. `gen 41%` is
@@ -211,7 +220,7 @@ hrx-loom 0.3.0 serving Inkling-2-Mini Q8). It is a different animal from a llama
 and the pane says so:
 
 ```
-│ ▏loom · thinkingmachines/Inkling-2-Mini                                             32K ctx  │
+│ ▏loom · thinkingmachines/Inkling-2-Mini                          pool 30.3 GiB · 32K ctx  │
 │   decode                                              ▁▁▁▁▁▁▁▆█████████████   30.0 tok/s  │
 │   prefill                                             ▁▆█▇█▇▁▁▁▁▁▁▁▁▁▁▁▁▁▁    0.0 tok/s  │
 │   busy  99%   ttft p50 280ms p95 1.2s   failed 1                                          │
@@ -231,6 +240,12 @@ and the pane says so:
 - **failed / rejected / cancelled** — request outcomes counted from the dashboard's first read
   (and from zero again on a re-registration), shown only once non-zero. Failed and rejected are
   red. Cancelled is yellow, because it is usually a client hanging up.
+- **pool** in the header — committed storage of the memory pool the model is deployed in, from
+  `/v1/status` (`server.resources.pools[].memory.storage.committed_bytes`), read every tick since
+  an `elastic` pool's commitment moves. Loom serves every model from one process, so there is no
+  per-model process to read; with other ready models in the same pool it reads `shared pool`.
+  Live 2026-12-01: 30.3 GiB committed for inkling-2-mini, against 30.6 GiB the loom-serve
+  process holds resident by fdinfo.
 - **draining** in the header — `admission_open` is 0: in-flight requests finish, new ones are
   turned away.
 - **draft** — speculative acceptance; shown only once the deployment has drafted.

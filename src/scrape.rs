@@ -15,6 +15,7 @@ use crate::config::{Backend, ServerConfig};
 use crate::loom::{self, LoomSample};
 use crate::metrics::Sample;
 use crate::models::{LoomModelEntry, ModelEntry, Phase, Props, Slot};
+use crate::procmem::{self, ChildFinder, ChildKey};
 
 /// Shared control surface for the scraper threads: pause, force-refresh, shutdown.
 #[derive(Default)]
@@ -83,6 +84,26 @@ pub struct PendingModel {
     pub n_ctx: Option<u64>,
 }
 
+/// A model's GPU footprint. The two servers can't report the same thing: a llama-server model is a
+/// process of its own, while loom serves every model from one process and one or more pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMemory {
+    /// GTT + VRAM resident in the llama-server child, from its DRM fdinfo: weights, KV cache and
+    /// compute buffers together ([`crate::procmem`]).
+    Process(u64),
+    /// Committed storage of the loom pool the model is deployed in. `shared` when other ready
+    /// models sit in the same pool, so the figure isn't this model's alone.
+    Pool { bytes: u64, shared: bool },
+}
+
+impl ModelMemory {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            ModelMemory::Process(b) | ModelMemory::Pool { bytes: b, .. } => b,
+        }
+    }
+}
+
 /// One loaded model's scrape. `metrics` and `slots` are independently optional — a model can
 /// support one endpoint and not the other.
 pub struct ModelScrape {
@@ -97,6 +118,8 @@ pub struct ModelScrape {
     /// would throw away the counters the next read has to diff against.
     pub slots: Option<Vec<Slot>>,
     pub props: Option<Props>,
+    /// What the model holds on the GPU, when that can be read at all.
+    pub memory: Option<ModelMemory>,
     /// Set on a loom-serve model in place of `sample`/`slots`/`props`, which stay `None` there.
     /// `None` on a loom model means its read didn't land this tick, exactly as `slots: None` does
     /// for llama-server.
@@ -155,6 +178,8 @@ fn scrape_loop(
     // `/props` is static per model, so it is fetched once when a model appears in the loaded set
     // and dropped when it leaves — not re-fetched every tick.
     let mut props_cache: Vec<(String, Props)> = Vec::new();
+    // Children are looked up in /proc only for a dispatcher on this machine.
+    let mut finder = cfg.is_local().then(|| ChildFinder::new(procmem::PROC_ROOT));
 
     while !control.is_quit() {
         // The deadline is measured from the *start* of the tick, not from when the poll returns.
@@ -165,7 +190,7 @@ fn scrape_loop(
         let deadline = Instant::now() + interval;
         if !control.is_paused() {
             let snapshot = match cfg.kind {
-                Backend::Llama => poll_once(index, &client, &mut props_cache),
+                Backend::Llama => poll_once(index, &client, &mut props_cache, finder.as_mut()),
                 Backend::Loom => poll_loom(index, &client),
             };
             if tx.send(snapshot).is_err() {
@@ -180,6 +205,7 @@ fn poll_once(
     index: usize,
     client: &ServerClient,
     props_cache: &mut Vec<(String, Props)>,
+    finder: Option<&mut ChildFinder>,
 ) -> ServerSnapshot {
     if let Err(e) = client.health() {
         return ServerSnapshot {
@@ -243,7 +269,30 @@ fn poll_once(
     // Drop entries for models that are no longer loaded, so the cache can't grow without bound.
     props_cache.retain(|(id, _)| models.iter().any(|m| &m.id == id));
 
+    if let Some(finder) = finder {
+        attach_process_memory(finder, &loaded, &mut models);
+    }
+
     ServerSnapshot { index, health: Ok(()), total_models, pending, models }
+}
+
+/// Each loaded model's child, found by the `--alias`/`--port` its router launched it with, and
+/// what that child holds on the GPU. A model whose child can't be found simply has no reading.
+fn attach_process_memory(
+    finder: &mut ChildFinder,
+    loaded: &[&ModelEntry],
+    models: &mut [ModelScrape],
+) {
+    let wanted: Vec<(&str, ChildKey)> = loaded
+        .iter()
+        .filter_map(|e| Some((e.id.as_str(), ChildKey::from_args(&e.status.args)?)))
+        .collect();
+    let pids = finder.find(&wanted, Instant::now());
+    for ((id, _), pid) in wanted.iter().zip(pids) {
+        if let Some(m) = models.iter_mut().find(|m| m.id == *id) {
+            m.memory = pid.and_then(|p| finder.gpu_resident(p)).map(ModelMemory::Process);
+        }
+    }
 }
 
 fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
@@ -302,6 +351,7 @@ fn scrape_model(client: &ServerClient, entry: &ModelEntry) -> ModelScrape {
         sample,
         slots,
         props: None,
+        memory: None,
         loom: None,
         error,
         stalled,
@@ -348,10 +398,21 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
         Ok(Scraped::NotLoaded) => (Default::default(), None, false),
         Err(e) => (Default::default(), Some(format!("{e:#}")), false),
     };
+    // Every tick, not once: an `elastic` pool's commitment moves with activation. A failed read
+    // only drops the figure — it is a header decoration, not worth an error row.
+    let status = client.loom_status().ok();
+    let pool_memory = |pool: &str| {
+        let bytes = status.as_ref()?.committed(pool).filter(|b| *b > 0)?;
+        let shared = ready.iter().filter(|e| e.loom.pool == pool).count() > 1;
+        Some(ModelMemory::Pool { bytes, shared })
+    };
+    let memory: Vec<Option<ModelMemory>> =
+        ready.iter().map(|e| pool_memory(&e.loom.pool)).collect();
 
     let models = ready
         .into_iter()
-        .map(|entry| {
+        .zip(memory)
+        .map(|(entry, memory)| {
             let sample = samples.remove(&entry.id);
             // A ready model with no series at all means the `model` label isn't the id
             // `/v1/models` reports — say so rather than drawing a model that never moves.
@@ -366,6 +427,7 @@ fn poll_loom(index: usize, client: &ServerClient) -> ServerSnapshot {
                 sample: None,
                 slots: None,
                 props: None,
+                memory,
                 loom: sample,
                 error,
                 stalled,
