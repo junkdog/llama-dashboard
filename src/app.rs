@@ -23,8 +23,11 @@ pub struct App {
     /// The palette `ui::render` activates each frame. The theme picker writes it as the cursor
     /// moves, so the whole dashboard is the preview.
     pub theme: ThemeId,
-    /// What the config file asked for, so keeping a different one can say how to make it stick.
+    /// What the config file holds, so keeping the theme it already has writes nothing.
     config_theme: ThemeId,
+    /// A kept theme waiting for `main` to write it into the config file. Same indirection as
+    /// [`Self::outbox`]: `event` stays free of IO, so `cargo test` never rewrites a real config.
+    pub theme_save: Option<ThemeId>,
     /// The one transient message slot. `None` most of the time.
     pub notice: Option<Notice>,
     /// Chosen unloads waiting for `main` to hand them to the [`crate::unload::Unloader`].
@@ -291,6 +294,7 @@ impl App {
             overlay: Overlay::None,
             theme: cfg.theme,
             config_theme: cfg.theme,
+            theme_save: None,
             notice: None,
             outbox: Vec::new(),
             scroll: 0,
@@ -505,23 +509,33 @@ impl App {
         }
     }
 
-    /// Chosen. The picker never writes the config, so a pick that differs from it says what line
-    /// would keep it rather than letting a restart silently undo it.
+    /// Chosen. A theme other than the config's is queued for `main` to save; previewing never
+    /// writes, only keeping does.
     pub fn keep_theme(&mut self, id: ThemeId) {
         self.theme = id;
         if id != self.config_theme {
-            // Short on purpose: it shares the chips row with every dispatcher.
-            let text = format!("set theme = \"{}\" to keep it", id.name());
-            self.notice = Some(Notice::now(text, NoticeKind::Done));
+            self.theme_save = Some(id);
         }
+    }
+
+    /// Fold in the outcome of writing `id` to the config file.
+    pub fn apply_theme_save(&mut self, id: ThemeId, result: anyhow::Result<()>) {
+        // Short on purpose: these share the chips row with every dispatcher.
+        let notice = match result {
+            // The line written, not the file: the file is the one you started with.
+            Ok(()) => {
+                self.config_theme = id;
+                Notice::now(format!("saved theme = \"{}\"", id.name()), NoticeKind::Done)
+            }
+            // The theme still applies for this session; only making it stick failed.
+            Err(e) => Notice::now(format!("theme not saved: {e:#}"), NoticeKind::Failed),
+        };
+        self.notice = Some(notice);
     }
 
     /// First run wrote a commented config; say where, since the defaults are now in use.
     pub fn note_config_created(&mut self, path: &std::path::Path) {
-        let shown = dirs::home_dir()
-            .and_then(|home| path.strip_prefix(home).ok())
-            .map_or_else(|| path.display().to_string(), |rel| format!("~/{}", rel.display()));
-        let text = format!("wrote {shown} — add your servers there");
+        let text = format!("wrote {} — add your servers there", tilde(path));
         self.notice = Some(Notice::now(text, NoticeKind::Done));
     }
 
@@ -1094,6 +1108,13 @@ fn measure(spans: &[Span], processing: bool) -> (Option<f64>, Option<f64>) {
         .iter()
         .any(|s| s.busy && s.cur.decoded <= s.prev.decoded && s.cur.prefilled <= s.prev.prefilled);
     (Some(decoded), (prefilled > 0.0 || !mid_batch).then_some(prefilled))
+}
+
+/// `~/.config/…` rather than the whole home path: notices share one row.
+fn tilde(path: &std::path::Path) -> String {
+    dirs::home_dir()
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map_or_else(|| path.display().to_string(), |rel| format!("~/{}", rel.display()))
 }
 
 #[cfg(test)]

@@ -59,7 +59,7 @@ poll_interval_ms = 1000     # scrape cadence per dispatcher
 bucket_ms        = 2000     # wall-clock width of one sparkline cell
 history          = 120      # cells per sparkline (4 minutes at the default bucket width)
 gpu              = "card1"  # GPU strip card; auto-detected when absent, "off" hides it
-theme            = "tokyonight-night"  # or "gruvbox-dark" (the default); `T` switches live
+theme            = "tokyonight-night"  # or "gruvbox-dark" (the default); `T` picks and saves
 
 [[server]]
 name = "rocm"
@@ -101,9 +101,13 @@ is simply absent when there is none.
 ### Themes
 
 `T` lists the themes, each with a swatch of its colors. Moving the cursor applies the theme under it
-to the whole dashboard, `Enter` keeps it, and `Esc` goes back to the one you started with. The
-picker never writes the config. A theme that differs from the config's `theme` is kept for the
-session only, and the status row shows the line that would keep it.
+to the whole dashboard, `Enter` keeps it, and `Esc` goes back to the one you started with.
+
+Keeping a theme saves it to the config file the dashboard started from. Only the top-level `theme`
+line changes: an existing one is rewritten in place (alignment and trailing comment kept), the
+first-run file's commented `# theme = …` is uncommented, and otherwise a `theme` line goes in under
+the file's opening comments. The edit is parsed before it is written, and swapped in by rename, so a
+failed save leaves the file as it was. A symlinked config stays a symlink.
 
 ### Unloading
 

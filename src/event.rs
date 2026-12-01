@@ -374,8 +374,9 @@ mod tests {
         handle(&mut app, &ctl, code(KeyCode::Enter));
         assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.theme, night());
-        // Not the config's theme, so the notice says how to keep it.
-        assert!(app.notice.as_ref().unwrap().text.contains("theme = \"tokyonight-night\""));
+        // Not the config's theme, so it is queued for `main` to save — and only on keeping:
+        // previewing it above queued nothing.
+        assert_eq!(app.theme_save, Some(night()));
     }
 
     #[test]
@@ -401,12 +402,13 @@ mod tests {
         handle(&mut app, &ctl, key('2'));
         assert_eq!(app.overlay, Overlay::None);
         assert_eq!(app.theme, night());
-        // Picking the config's own theme back needs no reminder.
-        app.notice = None;
+        assert_eq!(app.theme_save, Some(night()));
+        // Picking the config's own theme back has nothing to save.
+        app.theme_save = None;
         handle(&mut app, &ctl, key('T'));
         handle(&mut app, &ctl, key('1'));
         assert_eq!(app.theme, ThemeId::default());
-        assert!(app.notice.is_none());
+        assert_eq!(app.theme_save, None);
     }
 
     #[test]

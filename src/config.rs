@@ -24,8 +24,7 @@ pub const DEFAULT_CONFIG: &str = r#"# llama-dashboard configuration.
 # How often each dispatcher is scraped, in milliseconds.
 poll_interval_ms = 1000
 
-# Startup theme: "gruvbox-dark" or "tokyonight-night". `T` opens a picker to switch it for the
-# session.
+# Startup theme: "gruvbox-dark" or "tokyonight-night". Picking one with `T` rewrites this line.
 theme = "gruvbox-dark"
 
 # Wall-clock width of one sparkline cell, and how many cells are kept. Buckets are deliberately
@@ -216,9 +215,8 @@ const fn default_timeout_ms() -> u64 {
 
 impl Config {
     /// Resolve the config path and load it. A missing file yields [`Config::default`], and on the
-    /// default path it is also created from [`first_run_config`]; the second value is where, so
-    /// the UI can say so.
-    pub fn load(override_path: Option<&PathBuf>) -> Result<(Self, Option<PathBuf>)> {
+    /// default path it is also created from [`first_run_config`].
+    pub fn load(override_path: Option<&PathBuf>) -> Result<Loaded> {
         let path = match override_path {
             Some(p) => p.clone(),
             None => Self::path()?,
@@ -230,14 +228,18 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && override_path.is_none() => {
                 // Failing to write it is not worth refusing to start over: a read-only home still
                 // runs on the defaults, it just doesn't get the file.
-                let created = write_first_run(&path).ok().map(|()| path);
-                return Ok((Config::default(), created));
+                let created = write_first_run(&path).is_ok();
+                return Ok(Loaded {
+                    config: Config::default(),
+                    path: created.then_some(path),
+                    created,
+                });
             }
             Err(e) => return Err(e).with_context(|| format!("reading config {}", path.display())),
         };
-        let cfg = Self::from_toml_str(&text)
+        let config = Self::from_toml_str(&text)
             .with_context(|| format!("failed to parse {}", path.display()))?;
-        Ok((cfg, None))
+        Ok(Loaded { config, path: Some(path), created: false })
     }
 
     /// Where [`Config::load`] looks when no `--config` is given.
@@ -306,6 +308,118 @@ impl ServerConfig {
     }
 }
 
+/// What [`Config::load`] found.
+pub struct Loaded {
+    pub config: Config,
+    /// The file the config came from, which is also where a theme pick is saved. `None` only when
+    /// there was no file and the first-run one couldn't be written.
+    pub path: Option<PathBuf>,
+    /// This run wrote `path` from [`first_run_config`], so the UI can say so.
+    pub created: bool,
+}
+
+/// Set the top-level `theme` in the config at `path`, leaving every other byte of the file alone.
+///
+/// The edit is line-based rather than a TOML re-serialization, which would drop the comments the
+/// file is mostly made of. It is checked before anything is written: the edited text has to
+/// parse, and to parse to `theme`, or the file is left as it was. The write goes to a sibling
+/// temp file renamed over the original, so a crash never leaves half a config. The target is the
+/// canonical path, so a symlinked config (a dotfiles checkout) stays a symlink.
+pub fn save_theme(path: &Path, theme: ThemeId) -> Result<()> {
+    let path = std::fs::canonicalize(path)
+        .with_context(|| format!("resolving {}", path.display()))?;
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let edited = with_theme(&text, theme);
+    match Config::from_toml_str(&edited) {
+        Ok(cfg) if cfg.theme == theme => {}
+        Ok(_) => anyhow::bail!("could not place `theme` in {}; left it alone", path.display()),
+        Err(e) => return Err(e.context(format!("editing {} would break it", path.display()))),
+    }
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let perms = std::fs::metadata(&path)?.permissions();
+    std::fs::write(&tmp, edited).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, perms)?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))
+}
+
+/// `text` with its top-level `theme` set to `theme`, by the first rule that applies:
+///
+/// 1. an active `theme = …` line before the first table header is rewritten in place, keeping its
+///    indentation, its spacing around `=` and any trailing comment;
+/// 2. else a commented-out `# theme = …` there (the first-run file's) is uncommented the same way;
+/// 3. else `theme = "…"` goes in after the file's leading comment block. The top of the file is
+///    always top-level, which the space just above a `[[server]]` (often its comment) is not.
+fn with_theme(text: &str, theme: ThemeId) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let root = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+    let value = format!("\"{}\"", theme.name());
+
+    let active = |l: &str| theme_assignment(l).map(|a| a.with(&value));
+    // Only a commented line whose value is a string: `# theme = whatever you like` is prose.
+    let commented = |l: &str| {
+        let line = l.trim_start().strip_prefix('#')?.trim_start_matches('#').trim_start();
+        theme_assignment(line).filter(|a| a.quoted).map(|a| a.with(&value))
+    };
+    let edit = (0..root)
+        .find_map(|i| active(&lines[i]).map(|l| (i, l)))
+        .or_else(|| (0..root).find_map(|i| commented(&lines[i]).map(|l| (i, l))));
+
+    if let Some((i, line)) = edit {
+        lines[i] = line;
+    } else {
+        let at = lines
+            .iter()
+            .position(|l| !l.trim_start().starts_with('#'))
+            .unwrap_or(lines.len());
+        let mut insert = vec![format!("theme = {value}")];
+        // After a comment block, a blank line keeps the block reading as the file's header.
+        if at > 0 {
+            insert.insert(0, String::new());
+        }
+        // Next to other top-level keys it joins their group; a table header gets its own space.
+        if lines.get(at).is_some_and(|l| l.trim_start().starts_with('[')) {
+            insert.push(String::new());
+        }
+        lines.splice(at..at, insert);
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') || text.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// A `theme = …` line, split around its value.
+struct Assignment<'a> {
+    /// Indentation, key, `=` and the spacing around it: kept, so aligned configs stay aligned.
+    head: &'a str,
+    /// Whatever follows a quoted value's closing quote: spacing and a comment, kept.
+    tail: &'a str,
+    /// The value is a string (either quote style).
+    quoted: bool,
+}
+
+impl Assignment<'_> {
+    fn with(&self, value: &str) -> String {
+        format!("{}{value}{}", self.head, self.tail)
+    }
+}
+
+/// `None` for any line that doesn't assign the bare key `theme`.
+fn theme_assignment(line: &str) -> Option<Assignment<'_>> {
+    let rest = line.trim_start().strip_prefix("theme")?;
+    let value = rest.trim_start().strip_prefix('=')?.trim_start();
+    let head = &line[..line.len() - value.len()];
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let tail = quote
+        .and_then(|q| value[1..].find(q).map(|i| &value[i + 2..]))
+        .unwrap_or("");
+    Some(Assignment { head, tail, quoted: quote.is_some() })
+}
+
 /// `create_new`, so a file that appeared since the read is never overwritten.
 fn write_first_run(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -355,6 +469,76 @@ mod tests {
         assert_eq!(cfg.servers[0].url, Config::default().servers[0].url);
         // Uncommenting a key is the whole edit: the setting lines keep their exact spelling.
         assert!(text.contains("\n# theme = \"gruvbox-dark\"\n"));
+    }
+
+    fn night() -> ThemeId {
+        ThemeId::by_name("tokyonight-night").unwrap()
+    }
+
+    #[test]
+    fn an_active_theme_line_is_rewritten_in_place() {
+        let text = "# mine\nhistory          = 60\ntheme            = \"gruvbox-dark\"  # pick\n\n\
+                    [[server]]\nname = \"a\"\nurl = \"http://x:1\"\n";
+        let want = text.replace("\"gruvbox-dark\"  # pick", "\"tokyonight-night\"  # pick");
+        assert_eq!(with_theme(text, night()), want);
+        // Single quotes are a string too, and the comment after them survives.
+        assert_eq!(
+            with_theme("theme = 'gruvbox-dark' # x\n", night()),
+            "theme = \"tokyonight-night\" # x\n"
+        );
+    }
+
+    #[test]
+    fn the_first_run_files_commented_theme_is_uncommented() {
+        let edited = with_theme(&first_run_config(), night());
+        assert!(edited.contains("\ntheme = \"tokyonight-night\"\n"), "{edited}");
+        // Exactly one line changed.
+        let changed = first_run_config().lines().zip(edited.lines()).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 1);
+        assert_eq!(Config::from_toml_str(&edited).unwrap().theme, night());
+    }
+
+    #[test]
+    fn a_missing_theme_goes_after_the_leading_comments_never_into_a_table() {
+        let text = "# header\n# more\n\n[[server]]\nname = \"a\"\nurl = \"http://x:1\"\ntheme_x = 1\n";
+        let edited = with_theme(text, night());
+        assert_eq!(edited, text.replace("# more\n", "# more\n\ntheme = \"tokyonight-night\"\n"));
+
+        // A theme key inside a table is not the top-level one.
+        let in_table = "[[server]]\nname = \"a\"\nurl = \"http://x:1\"\n# theme = \"gruvbox-dark\"\n";
+        assert!(with_theme(in_table, night()).starts_with("theme = \"tokyonight-night\"\n\n[[server]]"));
+
+        assert_eq!(with_theme("", night()), "theme = \"tokyonight-night\"\n");
+        // Prose in a comment is not a commented-out setting.
+        assert_eq!(
+            with_theme("# theme = whatever you like\n", night()),
+            "# theme = whatever you like\n\ntheme = \"tokyonight-night\"\n"
+        );
+    }
+
+    #[test]
+    fn saving_a_theme_writes_through_a_symlink_and_refuses_to_break_a_file() {
+        let dir = std::env::temp_dir().join(format!("llama-dashboard-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.toml");
+        let link = dir.join("link.toml");
+        std::fs::write(&real, "# keep me\nhistory = 60\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        save_theme(&link, night()).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let text = std::fs::read_to_string(&real).unwrap();
+        assert_eq!(text, "# keep me\n\ntheme = \"tokyonight-night\"\nhistory = 60\n");
+        assert_eq!(Config::from_toml_str(&text).unwrap().theme, night());
+
+        // A file that no longer parses is not "fixed" by a save: it is left exactly as it was.
+        std::fs::write(&real, "history = =\n").unwrap();
+        assert!(save_theme(&real, night()).is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "history = =\n");
+        assert!(!dir.join("real.toml.tmp").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

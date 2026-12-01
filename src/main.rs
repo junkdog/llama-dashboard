@@ -61,7 +61,8 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let (cfg, created) = Config::load(args.config.as_ref())?;
+    let loaded = Config::load(args.config.as_ref())?;
+    let cfg = loaded.config;
     if cfg.servers.is_empty() {
         bail!("no servers configured; see --print-default-config");
     }
@@ -94,7 +95,9 @@ fn run() -> Result<()> {
     );
 
     let mut app = App::new(&cfg);
-    if let Some(path) = &created {
+    if loaded.created
+        && let Some(path) = &loaded.path
+    {
         app.note_config_created(path);
     }
     let res = ratatui::run(|terminal| -> Result<()> {
@@ -120,6 +123,14 @@ fn run() -> Result<()> {
                 // That is what lets the key path be unit-tested with nothing listening.
                 for req in app.outbox.drain(..) {
                     unloader.spawn(&control, req);
+                }
+                // Same for a kept theme: a few hundred bytes written in place, so on this thread.
+                if let Some(id) = app.theme_save.take() {
+                    let saved = match &loaded.path {
+                        Some(path) => config::save_theme(path, id),
+                        None => Err(anyhow::anyhow!("there is no config file to save it to")),
+                    };
+                    app.apply_theme_save(id, saved);
                 }
             }
         }
